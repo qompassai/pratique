@@ -35,8 +35,8 @@ fn adversarial_diacritic_stripped_lightshow_name_denied() {
     assert_eq!(cast.reason_codes, vec!["CAST_LAW_DENIED_NAME".to_string()]);
     assert_eq!(
         decision.overall,
-        Verdict::Allow,
-        "audit mode reports, not denies"
+        Verdict::Deny,
+        "shipped pack enforces since the Owner ruling of 2026-10-25"
     );
 }
 
@@ -240,17 +240,20 @@ fn adversarial_audit_log_contains_hash_never_raw_text() {
 
 #[test]
 fn adversarial_enforce_mode_flip_changes_overall_verdict() {
+    // The shipped ntranch pack enforces since the Owner ruling of
+    // 2026-10-25; the flip mechanism is exercised in the audit direction.
     let text = "Bianca waves from the wings.";
-    let audit_pack = load("ntranch", &[]);
-    let audit_decision = decide(&audit_pack, &subject(text, "ntranch", "strobe")).unwrap();
-    assert_eq!(audit_decision.overall, Verdict::Allow);
-    assert!(check(&audit_decision, "cast_law").would_deny);
-
-    let enforce_pack = load("ntranch", &[("cast_law", Mode::Enforce)]);
+    let enforce_pack = load("ntranch", &[]);
     let enforce_decision = decide(&enforce_pack, &subject(text, "ntranch", "strobe")).unwrap();
     assert_eq!(enforce_decision.overall, Verdict::Deny);
     assert_eq!(check(&enforce_decision, "cast_law").verdict, Verdict::Deny);
     assert_eq!(check(&enforce_decision, "cast_law").mode, Mode::Enforce);
+
+    let audit_pack = load("ntranch", &[("cast_law", Mode::Audit)]);
+    let audit_decision = decide(&audit_pack, &subject(text, "ntranch", "strobe")).unwrap();
+    assert_eq!(audit_decision.overall, Verdict::Allow);
+    assert!(check(&audit_decision, "cast_law").would_deny);
+    assert_eq!(check(&audit_decision, "cast_law").mode, Mode::Audit);
 }
 
 #[test]
@@ -346,8 +349,8 @@ fn adversarial_stamp_missing_is_a_finding() {
     assert_eq!(stamp.reason_codes, vec!["LANE_STAMP_MISSING".to_string()]);
     assert_eq!(
         decision.overall,
-        Verdict::Allow,
-        "audit mode reports, not denies"
+        Verdict::Deny,
+        "shipped pack enforces since the Owner ruling of 2026-10-25"
     );
 }
 
