@@ -106,7 +106,8 @@ fn validation_packs_load_with_expected_identity() {
     assert_eq!(ntranch.pack_id, "ntranch");
     assert_eq!(ntranch.lane, "ntranch");
     assert_eq!(ntranch.checks.len(), 6);
-    assert!(ntranch.checks.iter().all(|c| c.mode == Mode::Audit));
+    // Enforce since the Owner ruling of 2026-10-25 (shipped audit before).
+    assert!(ntranch.checks.iter().all(|c| c.mode == Mode::Enforce));
     let qompass = load("qompass", &[]);
     assert_eq!(qompass.pack_id, "qompass");
     assert_eq!(qompass.lane, "qompass");
