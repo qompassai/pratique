@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::audit;
-use crate::core::{Subject, decide};
+use crate::core::{AssetSubject, Subject, decide, decide_asset, decide_upload};
 use crate::rules::{LoadedPack, sha256_hex};
 use crate::status::gate_status;
 
@@ -71,6 +71,63 @@ impl Gate {
             .map_err(|err| format!("audit log write failed: {err}"))?;
         serde_json::to_value(&decision).map_err(|err| err.to_string())
     }
+
+    fn check_asset(&self, arguments: &Value) -> Result<Value, String> {
+        let lane = arguments
+            .get("lane")
+            .and_then(Value::as_str)
+            .ok_or("missing or non-string argument: lane")?;
+        if lane != "ntranch" && lane != "qompass" {
+            return Err(format!("unknown lane: {lane}"));
+        }
+        let purpose = arguments
+            .get("purpose")
+            .and_then(Value::as_str)
+            .unwrap_or("asset");
+        if purpose != "asset" && purpose != "upload" {
+            return Err(format!("unknown purpose: {purpose}"));
+        }
+        let optional_string = |name: &str| -> Result<Option<String>, String> {
+            match arguments.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(value)) => Ok(Some(value.clone())),
+                Some(_) => Err(format!("non-string argument: {name}")),
+            }
+        };
+        let models = match arguments.get("models") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut models = Vec::with_capacity(items.len());
+                for item in items {
+                    models.push(
+                        item.as_str()
+                            .ok_or("non-string entry in argument: models")?
+                            .to_string(),
+                    );
+                }
+                models
+            }
+            Some(_) => return Err("non-array argument: models".to_string()),
+        };
+        let subject = AssetSubject::new(
+            lane.to_string(),
+            optional_string("stamp")?,
+            optional_string("character")?,
+            models,
+            optional_string("family")?,
+        )
+        .map_err(|err| err.to_string())?;
+        let decision = if purpose == "upload" {
+            decide_upload(&self.pack, &subject)
+        } else {
+            decide_asset(&self.pack, &subject)
+        }
+        .map_err(|err| err.to_string())?;
+        let records = audit::records_for(&decision, &subject.audit_hash(), &audit::now_timestamp());
+        audit::append_records(&self.audit_log, &records)
+            .map_err(|err| format!("audit log write failed: {err}"))?;
+        serde_json::to_value(&decision).map_err(|err| err.to_string())
+    }
 }
 
 fn tool_definitions() -> Value {
@@ -86,6 +143,28 @@ fn tool_definitions() -> Value {
                     "kind": { "type": "string", "enum": ["strobe", "generic", "estate-docs"], "description": "Subject kind tag; decides which checks apply." }
                 },
                 "required": ["text", "lane", "kind"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        },
+        {
+            "name": "pratique_check_asset",
+            "description": "Run the loaded rule pack's asset checks over one asset's structured metadata and return per-check verdicts. purpose \"asset\" runs the registration checks (lane stamp, two-model); purpose \"upload\" additionally runs the license record check and is the gate the upload path invokes before an upload. A separate tool from pratique_check_text because asset subjects are structured metadata, not text: the text tool's contract (required text, text kind tags) cannot express them without going optional-everything. Writes an audit record (subject SHA-256 only, never the raw metadata).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lane": { "type": "string", "enum": ["ntranch", "qompass"], "description": "Subject lane tag." },
+                    "purpose": { "type": "string", "enum": ["asset", "upload"], "description": "Gate entry point: registration checks, or the upload gate. Default asset." },
+                    "stamp": { "type": "string", "description": "The lane/profile stamp the asset carries, spelled as carried. Omit when unstamped." },
+                    "character": { "type": "string", "description": "Character the asset names, if any. Omit for non-character assets." },
+                    "models": { "type": "array", "items": { "type": "string" }, "description": "Model identifiers the asset references." },
+                    "family": { "type": "string", "description": "Model/dataset family the asset derives from (upload gate). Omit when no family is claimed." }
+                },
+                "required": ["lane"],
                 "additionalProperties": false
             },
             "annotations": {
@@ -182,6 +261,10 @@ fn handle_tools_call(gate: &Gate, frame: &Value, id: Value) -> Value {
     match name {
         "pratique_gate_status" => rpc_result(id, tool_result(&gate.status(), false)),
         "pratique_check_text" => match gate.check_text(&arguments) {
+            Ok(decision) => rpc_result(id, tool_result(&decision, false)),
+            Err(message) => rpc_result(id, tool_result(&json!({ "error": message }), true)),
+        },
+        "pratique_check_asset" => match gate.check_asset(&arguments) {
             Ok(decision) => rpc_result(id, tool_result(&decision, false)),
             Err(message) => rpc_result(id, tool_result(&json!({ "error": message }), true)),
         },

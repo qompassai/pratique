@@ -15,7 +15,11 @@ use sha2::{Digest, Sha256};
 use crate::matching::Phrase;
 
 /// Kind of check a pack entry wires up. New kinds are new code; new packs
-/// are new data. S1 ships exactly these three kinds.
+/// are new data. S1 ships the three text kinds; S2/S3 add the three asset
+/// kinds. A kind belongs to exactly one subject family: text kinds
+/// evaluate [`crate::core::Subject`], asset kinds evaluate
+/// [`crate::core::AssetSubject`], and a decision lists only its own
+/// family's checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckKind {
     /// Deny when a denied-cast name appears in an applicable subject.
@@ -24,16 +28,28 @@ pub enum CheckKind {
     NameRule,
     /// Deny when a listed term appears in an applicable subject.
     TermList,
+    /// Verify an asset's claimed lane/profile stamp against the pack.
+    LaneStamp,
+    /// Verify a character asset references exactly the canonical models.
+    TwoModel,
+    /// Verify an upload's model/dataset family has a clear license
+    /// determination on record in the pack.
+    LicenseRecord,
 }
 
 impl CheckKind {
     /// Machine-readable reason code emitted when this kind finds a match.
+    /// The asset kinds emit more specific codes per violation (see
+    /// `core`); these are their umbrella codes.
     #[must_use]
     pub fn reason_code(self) -> &'static str {
         match self {
             CheckKind::CastLaw => "CAST_LAW_DENIED_NAME",
             CheckKind::NameRule => "NAME_RULE_OWNER_NAME",
             CheckKind::TermList => "TERM_LIST_DENIED_TERM",
+            CheckKind::LaneStamp => "LANE_STAMP_INVALID",
+            CheckKind::TwoModel => "TWO_MODEL_VIOLATION",
+            CheckKind::LicenseRecord => "LICENSE_GATE_FAILED",
         }
     }
 
@@ -42,6 +58,76 @@ impl CheckKind {
     pub fn folds_plural(self) -> bool {
         matches!(self, CheckKind::TermList)
     }
+
+    /// Whether this kind evaluates asset subjects (S2/S3) rather than
+    /// text subjects (S1).
+    #[must_use]
+    pub fn is_asset(self) -> bool {
+        matches!(
+            self,
+            CheckKind::LaneStamp | CheckKind::TwoModel | CheckKind::LicenseRecord
+        )
+    }
+}
+
+/// A license determination's standing, as recorded in pack data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LicenseStatus {
+    /// Determined clear for upload.
+    Clear,
+    /// Determined not uploadable.
+    Blocked,
+    /// Raised but not yet determined (e.g. a license read outstanding).
+    Undetermined,
+}
+
+impl LicenseStatus {
+    /// Parse the pack-data spelling (`clear` / `blocked` / `undetermined`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "clear" => Some(LicenseStatus::Clear),
+            "blocked" => Some(LicenseStatus::Blocked),
+            "undetermined" => Some(LicenseStatus::Undetermined),
+            _ => None,
+        }
+    }
+
+    /// The pack-data spelling of this status.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LicenseStatus::Clear => "clear",
+            LicenseStatus::Blocked => "blocked",
+            LicenseStatus::Undetermined => "undetermined",
+        }
+    }
+}
+
+/// One character's canonical model set, from pack data.
+#[derive(Debug, Clone)]
+pub struct CharacterEntry {
+    /// Character name as written in the pack data.
+    pub name: String,
+    /// Identity key of the name (see `matching::joined_key`).
+    pub key: String,
+    /// Canonical model identifiers, as written in the pack data.
+    pub models: Vec<String>,
+    /// Identity keys of `models`, in the same order.
+    pub model_keys: Vec<String>,
+}
+
+/// One license determination on record, from pack data.
+#[derive(Debug, Clone)]
+pub struct LicenseEntry {
+    /// Model/dataset family name as written in the pack data.
+    pub family: String,
+    /// Identity key of the family.
+    pub key: String,
+    /// The recorded determination.
+    pub status: LicenseStatus,
+    /// Where the determination comes from (may be empty).
+    pub basis: String,
 }
 
 /// Per-check gate mode. The flip mechanism is configuration only.
@@ -95,6 +181,15 @@ pub struct LoadedCheck {
     pub allowed_phrases: Vec<Phrase>,
     /// Phrases whose presence is a finding.
     pub denied_phrases: Vec<Phrase>,
+    /// Lane-stamp data: identity keys of the profiles a stamp may claim
+    /// under this pack's lane. Empty for non-stamp checks.
+    pub profiles: Vec<String>,
+    /// Two-model data: canonical model sets by character. Empty for
+    /// non-two-model checks.
+    pub characters: Vec<CharacterEntry>,
+    /// License data: determinations on record by family. Empty for
+    /// non-license checks.
+    pub licenses: Vec<LicenseEntry>,
 }
 
 /// Provenance of one loaded rule data file.
@@ -192,6 +287,12 @@ struct CheckFile {
     tokens_file: Option<String>,
     #[serde(default)]
     terms_file: Option<String>,
+    #[serde(default)]
+    profiles_file: Option<String>,
+    #[serde(default)]
+    models_file: Option<String>,
+    #[serde(default)]
+    licenses_file: Option<String>,
 }
 
 fn default_enabled() -> bool {
@@ -264,6 +365,178 @@ fn load_phrases(
     Ok(phrases)
 }
 
+/// Load a lane-stamp profiles file: a JSON array of profile names.
+/// Returns the profiles' identity keys; duplicates after normalization
+/// are a data error (two spellings of one profile would be one profile).
+fn load_profiles(
+    pack_dir: &Path,
+    file_name: &str,
+    sources: &mut Vec<RuleSource>,
+) -> Result<Vec<String>, LoadError> {
+    let phrases = load_phrases(pack_dir, file_name, sources)?;
+    let mut keys: Vec<String> = Vec::with_capacity(phrases.len());
+    for phrase in &phrases {
+        let key = phrase.key().to_string();
+        if keys.contains(&key) {
+            return Err(invalid(
+                &pack_dir.join(file_name),
+                format!(
+                    "duplicate profile after normalization: {:?}",
+                    phrase.display
+                ),
+            ));
+        }
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
+/// Load a two-model file: a JSON object mapping each character name to
+/// its canonical model identifiers. Fail-closed like every loader:
+/// empty map, a character with no models, a model that normalizes to
+/// nothing, or duplicates after normalization are all startup errors.
+/// The engine never hardcodes how many models are canonical — the pack
+/// data declares the set, and the check demands exactly that set.
+fn load_character_models(
+    pack_dir: &Path,
+    file_name: &str,
+    sources: &mut Vec<RuleSource>,
+) -> Result<Vec<CharacterEntry>, LoadError> {
+    let path = pack_dir.join(file_name);
+    let bytes = read_file(&path)?;
+    let sha256 = sha256_hex(&bytes);
+    let map: BTreeMap<String, Vec<String>> = serde_json::from_slice(&bytes)
+        .map_err(|err| invalid(&path, format!("not a JSON object of string arrays: {err}")))?;
+    if map.is_empty() {
+        return Err(invalid(
+            &path,
+            "character model file is empty; refusing empty ruleset",
+        ));
+    }
+    let mut entries: Vec<CharacterEntry> = Vec::with_capacity(map.len());
+    for (name, models) in &map {
+        let name_phrase = Phrase::new(name).ok_or_else(|| {
+            invalid(
+                &path,
+                format!("character name normalizes to nothing: {name:?}"),
+            )
+        })?;
+        if entries
+            .iter()
+            .any(|entry: &CharacterEntry| entry.key == name_phrase.key())
+        {
+            return Err(invalid(
+                &path,
+                format!("duplicate character after normalization: {name:?}"),
+            ));
+        }
+        if models.is_empty() {
+            return Err(invalid(
+                &path,
+                format!("character {name:?} declares no canonical models"),
+            ));
+        }
+        let mut model_keys: Vec<String> = Vec::with_capacity(models.len());
+        for model in models {
+            let model_phrase = Phrase::new(model).ok_or_else(|| {
+                invalid(&path, format!("model id normalizes to nothing: {model:?}"))
+            })?;
+            let key = model_phrase.key().to_string();
+            if model_keys.contains(&key) {
+                return Err(invalid(
+                    &path,
+                    format!("character {name:?} lists duplicate model: {model:?}"),
+                ));
+            }
+            model_keys.push(key);
+        }
+        entries.push(CharacterEntry {
+            name: name.clone(),
+            key: name_phrase.key().to_string(),
+            models: models.clone(),
+            model_keys,
+        });
+    }
+    sources.push(RuleSource {
+        file: file_name.to_string(),
+        sha256,
+        entries: entries.len(),
+    });
+    Ok(entries)
+}
+
+#[derive(Debug, Deserialize)]
+struct LicenseFileEntry {
+    family: String,
+    status: String,
+    #[serde(default)]
+    basis: String,
+}
+
+/// Load a license-records file: a JSON array of
+/// `{family, status, basis?}` determinations. Unknown status spellings
+/// and duplicate families are startup errors — a gate that cannot read
+/// its own record book does not guess.
+fn load_licenses(
+    pack_dir: &Path,
+    file_name: &str,
+    sources: &mut Vec<RuleSource>,
+) -> Result<Vec<LicenseEntry>, LoadError> {
+    let path = pack_dir.join(file_name);
+    let bytes = read_file(&path)?;
+    let sha256 = sha256_hex(&bytes);
+    let raw: Vec<LicenseFileEntry> = serde_json::from_slice(&bytes)
+        .map_err(|err| invalid(&path, format!("not a JSON array of license records: {err}")))?;
+    if raw.is_empty() {
+        return Err(invalid(
+            &path,
+            "license record file is empty; refusing empty ruleset",
+        ));
+    }
+    let mut entries: Vec<LicenseEntry> = Vec::with_capacity(raw.len());
+    for record in &raw {
+        let family_phrase = Phrase::new(&record.family).ok_or_else(|| {
+            invalid(
+                &path,
+                format!("license family normalizes to nothing: {:?}", record.family),
+            )
+        })?;
+        let status = LicenseStatus::parse(&record.status).ok_or_else(|| {
+            invalid(
+                &path,
+                format!(
+                    "license family {:?} has unknown status {:?}",
+                    record.family, record.status
+                ),
+            )
+        })?;
+        if entries
+            .iter()
+            .any(|entry: &LicenseEntry| entry.key == family_phrase.key())
+        {
+            return Err(invalid(
+                &path,
+                format!(
+                    "duplicate license family after normalization: {:?}",
+                    record.family
+                ),
+            ));
+        }
+        entries.push(LicenseEntry {
+            family: record.family.clone(),
+            key: family_phrase.key().to_string(),
+            status,
+            basis: record.basis.clone(),
+        });
+    }
+    sources.push(RuleSource {
+        file: file_name.to_string(),
+        sha256,
+        entries: entries.len(),
+    });
+    Ok(entries)
+}
+
 fn required_file(
     check: &CheckFile,
     field: Option<&String>,
@@ -315,6 +588,9 @@ pub fn load_pack(
             "cast_law" => CheckKind::CastLaw,
             "name_rule" => CheckKind::NameRule,
             "term_list" => CheckKind::TermList,
+            "lane_stamp" => CheckKind::LaneStamp,
+            "two_model" => CheckKind::TwoModel,
+            "license_record" => CheckKind::LicenseRecord,
             other => {
                 return Err(invalid(
                     &manifest_path,
@@ -331,7 +607,20 @@ pub fn load_pack(
                 )
             })?,
         };
-        let (allowed_phrases, denied_phrases) = match kind {
+        let mut loaded = LoadedCheck {
+            id: check.id.clone(),
+            kind,
+            enabled: check.enabled,
+            mode,
+            applies_lanes: check.applies_to.lanes.clone(),
+            applies_kinds: check.applies_to.kinds.clone(),
+            allowed_phrases: Vec::new(),
+            denied_phrases: Vec::new(),
+            profiles: Vec::new(),
+            characters: Vec::new(),
+            licenses: Vec::new(),
+        };
+        match kind {
             CheckKind::CastLaw => {
                 let allowed = required_file(
                     check,
@@ -340,30 +629,31 @@ pub fn load_pack(
                 )?;
                 let denied =
                     required_file(check, check.denied_names_file.as_ref(), "denied_names_file")?;
-                (
-                    load_phrases(pack_dir, &allowed, &mut sources)?,
-                    load_phrases(pack_dir, &denied, &mut sources)?,
-                )
+                loaded.allowed_phrases = load_phrases(pack_dir, &allowed, &mut sources)?;
+                loaded.denied_phrases = load_phrases(pack_dir, &denied, &mut sources)?;
             }
             CheckKind::NameRule => {
                 let tokens = required_file(check, check.tokens_file.as_ref(), "tokens_file")?;
-                (Vec::new(), load_phrases(pack_dir, &tokens, &mut sources)?)
+                loaded.denied_phrases = load_phrases(pack_dir, &tokens, &mut sources)?;
             }
             CheckKind::TermList => {
                 let terms = required_file(check, check.terms_file.as_ref(), "terms_file")?;
-                (Vec::new(), load_phrases(pack_dir, &terms, &mut sources)?)
+                loaded.denied_phrases = load_phrases(pack_dir, &terms, &mut sources)?;
             }
-        };
-        checks.push(LoadedCheck {
-            id: check.id.clone(),
-            kind,
-            enabled: check.enabled,
-            mode,
-            applies_lanes: check.applies_to.lanes.clone(),
-            applies_kinds: check.applies_to.kinds.clone(),
-            allowed_phrases,
-            denied_phrases,
-        });
+            CheckKind::LaneStamp => {
+                let profiles = required_file(check, check.profiles_file.as_ref(), "profiles_file")?;
+                loaded.profiles = load_profiles(pack_dir, &profiles, &mut sources)?;
+            }
+            CheckKind::TwoModel => {
+                let models = required_file(check, check.models_file.as_ref(), "models_file")?;
+                loaded.characters = load_character_models(pack_dir, &models, &mut sources)?;
+            }
+            CheckKind::LicenseRecord => {
+                let licenses = required_file(check, check.licenses_file.as_ref(), "licenses_file")?;
+                loaded.licenses = load_licenses(pack_dir, &licenses, &mut sources)?;
+            }
+        }
+        checks.push(loaded);
     }
 
     for (check_id, mode) in mode_overrides {

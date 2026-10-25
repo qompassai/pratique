@@ -20,6 +20,9 @@ pub fn gate_status(pack: &LoadedPack, audit_log: &Path) -> Value {
                     crate::rules::CheckKind::CastLaw => "cast_law",
                     crate::rules::CheckKind::NameRule => "name_rule",
                     crate::rules::CheckKind::TermList => "term_list",
+                    crate::rules::CheckKind::LaneStamp => "lane_stamp",
+                    crate::rules::CheckKind::TwoModel => "two_model",
+                    crate::rules::CheckKind::LicenseRecord => "license_record",
                 },
                 "enabled": check.enabled,
                 "mode": check.mode.as_str(),
@@ -29,6 +32,12 @@ pub fn gate_status(pack: &LoadedPack, audit_log: &Path) -> Value {
                 },
                 "denied_terms": check.denied_phrases.len(),
                 "allowed_terms": check.allowed_phrases.len(),
+                "asset_entries": match check.kind {
+                    crate::rules::CheckKind::LaneStamp => check.profiles.len(),
+                    crate::rules::CheckKind::TwoModel => check.characters.len(),
+                    crate::rules::CheckKind::LicenseRecord => check.licenses.len(),
+                    _ => 0,
+                },
             })
         })
         .collect();

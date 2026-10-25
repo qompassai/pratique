@@ -79,6 +79,24 @@ impl Phrase {
             joined,
         })
     }
+
+    /// The phrase's identity key: its normalized tokens concatenated.
+    /// Two spellings with the same key are the same phrase (`Vivienne`,
+    /// `VIVIENNE`, and `Viv-ienne` all key to `vivienne`). Asset checks
+    /// compare identifiers — character names, model ids, license
+    /// families, stamp segments — by key, never by raw spelling.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.joined
+    }
+}
+
+/// Identity key of an arbitrary identifier string, per [`Phrase::key`].
+/// An identifier that normalizes to zero tokens keys to the empty string,
+/// which matches no pack entry.
+#[must_use]
+pub fn joined_key(text: &str) -> String {
+    tokenize(&normalize(text)).concat()
 }
 
 /// Strip one trailing `s` from tokens longer than three characters.

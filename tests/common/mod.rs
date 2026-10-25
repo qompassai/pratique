@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use pratique::core::{CheckVerdict, GateDecision, Subject};
+use pratique::core::{AssetSubject, CheckVerdict, GateDecision, Subject};
 use pratique::rules::{LoadedPack, Mode, load_pack};
 
 /// The crate root (packs live under it).
@@ -25,6 +25,24 @@ pub fn load(pack: &str, overrides: &[(&str, Mode)]) -> LoadedPack {
 pub fn subject(text: &str, lane: &str, kind: &str) -> Subject {
     Subject::new(text.to_string(), lane.to_string(), kind.to_string())
         .unwrap_or_else(|err| panic!("subject must build: {err}"))
+}
+
+/// Build a bounded asset subject from string slices.
+pub fn asset(
+    lane: &str,
+    stamp: Option<&str>,
+    character: Option<&str>,
+    models: &[&str],
+    family: Option<&str>,
+) -> AssetSubject {
+    AssetSubject::new(
+        lane.to_string(),
+        stamp.map(str::to_string),
+        character.map(str::to_string),
+        models.iter().map(|model| (*model).to_string()).collect(),
+        family.map(str::to_string),
+    )
+    .unwrap_or_else(|err| panic!("asset subject must build: {err}"))
 }
 
 /// Find one check's verdict by id.

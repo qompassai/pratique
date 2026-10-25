@@ -6,12 +6,12 @@ mod common;
 
 use std::io::Cursor;
 
-use pratique::core::{Subject, Verdict, decide};
+use pratique::core::{AssetSubject, Subject, Verdict, decide, decide_asset, decide_upload};
 use pratique::mcp::{Gate, serve};
 use pratique::rules::{Mode, load_pack, sha256_hex};
 use serde_json::{Value, json};
 
-use common::{check, load, subject, temp_dir};
+use common::{asset, check, load, subject, temp_dir};
 
 fn run_mcp(gate: &Gate, input: &str) -> Vec<Value> {
     let mut out: Vec<u8> = Vec::new();
@@ -334,4 +334,488 @@ fn adversarial_missing_or_empty_pack_data_is_startup_error() {
     std::fs::write(dir.join("terms.json"), "[]").unwrap();
     let empty = load_pack(&dir, &std::collections::BTreeMap::new());
     assert!(empty.is_err(), "an empty ruleset must never load silently");
+}
+
+#[test]
+fn adversarial_stamp_missing_is_a_finding() {
+    let pack = load("ntranch", &[]);
+    let decision = decide_asset(&pack, &asset("ntranch", None, None, &[], None)).unwrap();
+    let stamp = check(&decision, "lane_stamp");
+    assert!(stamp.applicable);
+    assert!(stamp.would_deny);
+    assert_eq!(stamp.reason_codes, vec!["LANE_STAMP_MISSING".to_string()]);
+    assert_eq!(
+        decision.overall,
+        Verdict::Allow,
+        "audit mode reports, not denies"
+    );
+}
+
+#[test]
+fn adversarial_stamp_malformed_variants_are_findings() {
+    let pack = load("ntranch", &[]);
+    for bad in [
+        "",
+        "ntranch",
+        "ntranch/",
+        "/atelier",
+        "ntranch/atelier/extra",
+        "nt ranch/atelier",
+        "ntranch/at elier",
+    ] {
+        let decision = decide_asset(&pack, &asset("ntranch", Some(bad), None, &[], None)).unwrap();
+        let stamp = check(&decision, "lane_stamp");
+        assert!(stamp.would_deny, "stamp {bad:?} must be a finding");
+        assert_eq!(
+            stamp.reason_codes,
+            vec!["LANE_STAMP_MALFORMED".to_string()],
+            "stamp {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn adversarial_stamp_lane_mismatch_is_a_finding() {
+    // A perfectly well-formed stamp for the *other* lane is not valid
+    // here: the stamp must be consistent with this pack's lane.
+    let pack = load("ntranch", &[]);
+    let decision = decide_asset(
+        &pack,
+        &asset("ntranch", Some("qompass/atelier"), None, &[], None),
+    )
+    .unwrap();
+    let stamp = check(&decision, "lane_stamp");
+    assert!(stamp.would_deny);
+    assert_eq!(
+        stamp.reason_codes,
+        vec!["LANE_STAMP_LANE_MISMATCH".to_string()]
+    );
+}
+
+#[test]
+fn adversarial_stamp_profile_unknown_is_a_finding() {
+    let pack = load("ntranch", &[]);
+    let decision = decide_asset(
+        &pack,
+        &asset("ntranch", Some("ntranch/stranger"), None, &[], None),
+    )
+    .unwrap();
+    let stamp = check(&decision, "lane_stamp");
+    assert!(stamp.would_deny);
+    assert_eq!(
+        stamp.reason_codes,
+        vec!["LANE_STAMP_PROFILE_UNKNOWN".to_string()]
+    );
+}
+
+#[test]
+fn adversarial_two_model_third_model_is_a_finding() {
+    // The two-model rule's core case: a registration referencing a
+    // third model beyond chibi base + the one adult model.
+    let pack = load("ntranch", &[]);
+    let decision = decide_asset(
+        &pack,
+        &asset(
+            "ntranch",
+            Some("ntranch/atelier"),
+            Some("Vivienne"),
+            &["vivienne-chibi", "vivienne-alt", "vivienne-mature"],
+            None,
+        ),
+    )
+    .unwrap();
+    let two_model = check(&decision, "two_model");
+    assert!(two_model.would_deny);
+    assert_eq!(
+        two_model.reason_codes,
+        vec!["TWO_MODEL_UNKNOWN_MODEL".to_string()]
+    );
+    assert_eq!(two_model.matched_terms, vec!["vivienne-alt".to_string()]);
+}
+
+#[test]
+fn adversarial_two_model_missing_canonical_is_a_finding() {
+    let pack = load("ntranch", &[]);
+    let partial = decide_asset(
+        &pack,
+        &asset(
+            "ntranch",
+            Some("ntranch/atelier"),
+            Some("Vivienne"),
+            &["vivienne-chibi"],
+            None,
+        ),
+    )
+    .unwrap();
+    let two_model = check(&partial, "two_model");
+    assert!(two_model.would_deny);
+    assert_eq!(
+        two_model.reason_codes,
+        vec!["TWO_MODEL_MISSING_MODEL".to_string()]
+    );
+    assert_eq!(two_model.matched_terms, vec!["vivienne-mature".to_string()]);
+
+    let empty = decide_asset(
+        &pack,
+        &asset(
+            "ntranch",
+            Some("ntranch/atelier"),
+            Some("Vivienne"),
+            &[],
+            None,
+        ),
+    )
+    .unwrap();
+    let two_model = check(&empty, "two_model");
+    assert!(two_model.would_deny);
+    assert_eq!(
+        two_model.matched_terms,
+        vec!["vivienne-chibi".to_string(), "vivienne-mature".to_string()]
+    );
+}
+
+#[test]
+fn adversarial_two_model_unknown_character_is_a_finding() {
+    // A Light Show name resolves against nothing in the Strobe pack:
+    // the character table is keyed to Strobe names only.
+    let pack = load("ntranch", &[]);
+    let decision = decide_asset(
+        &pack,
+        &asset(
+            "ntranch",
+            Some("ntranch/atelier"),
+            Some("Bianca"),
+            &["bianca-chibi", "bianca-mature"],
+            None,
+        ),
+    )
+    .unwrap();
+    let two_model = check(&decision, "two_model");
+    assert!(two_model.would_deny);
+    assert_eq!(
+        two_model.reason_codes,
+        vec!["TWO_MODEL_UNKNOWN_CHARACTER".to_string()]
+    );
+}
+
+#[test]
+fn adversarial_two_model_spelling_variants_still_resolve() {
+    // Case/punctuation respellings neither evade the rule nor false-fire
+    // it: identifiers compare by identity key.
+    let pack = load("ntranch", &[]);
+    let decision = decide_asset(
+        &pack,
+        &asset(
+            "ntranch",
+            Some("ntranch/atelier"),
+            Some("VIVIENNE"),
+            &["Vivienne-Chibi", "VIVIENNE MATURE"],
+            None,
+        ),
+    )
+    .unwrap();
+    assert!(!check(&decision, "two_model").would_deny);
+}
+
+#[test]
+fn adversarial_upload_family_missing_or_unknown_is_a_finding() {
+    let pack = load("ntranch", &[]);
+    let missing = decide_upload(
+        &pack,
+        &asset("ntranch", Some("ntranch/atelier"), None, &[], None),
+    )
+    .unwrap();
+    let license = check(&missing, "license_record");
+    assert!(license.would_deny);
+    assert_eq!(
+        license.reason_codes,
+        vec!["LICENSE_FAMILY_MISSING".to_string()]
+    );
+
+    let unknown = decide_upload(
+        &pack,
+        &asset(
+            "ntranch",
+            Some("ntranch/atelier"),
+            None,
+            &[],
+            Some("some-unrecorded-model"),
+        ),
+    )
+    .unwrap();
+    let license = check(&unknown, "license_record");
+    assert!(license.would_deny);
+    assert_eq!(
+        license.reason_codes,
+        vec!["LICENSE_RECORD_MISSING".to_string()]
+    );
+    assert_eq!(
+        license.matched_terms,
+        vec!["some-unrecorded-model".to_string()]
+    );
+}
+
+#[test]
+fn adversarial_upload_undetermined_or_blocked_family_is_not_clear() {
+    let pack = load("ntranch", &[]);
+    for (family, status) in [
+        ("illustrious", "undetermined"),
+        ("pony-diffusion-v6-xl", "blocked"),
+    ] {
+        let decision = decide_upload(
+            &pack,
+            &asset("ntranch", Some("ntranch/atelier"), None, &[], Some(family)),
+        )
+        .unwrap();
+        let license = check(&decision, "license_record");
+        assert!(license.would_deny, "{family} must not pass the upload gate");
+        assert_eq!(license.reason_codes, vec!["LICENSE_NOT_CLEAR".to_string()]);
+        assert!(license.matched_terms.contains(&status.to_string()));
+    }
+}
+
+#[test]
+fn adversarial_upload_gate_reports_every_finding() {
+    // An unstamped upload of an undetermined family surfaces both
+    // findings at once; nothing is silently passed over.
+    let pack = load("ntranch", &[]);
+    let decision = decide_upload(
+        &pack,
+        &asset("ntranch", None, None, &[], Some("illustrious")),
+    )
+    .unwrap();
+    assert!(check(&decision, "lane_stamp").would_deny);
+    assert!(check(&decision, "license_record").would_deny);
+}
+
+#[test]
+fn adversarial_enforce_flip_on_asset_checks_denies() {
+    let enforce_pack = load(
+        "ntranch",
+        &[
+            ("lane_stamp", Mode::Enforce),
+            ("license_record", Mode::Enforce),
+        ],
+    );
+    let unstamped = decide_upload(
+        &enforce_pack,
+        &asset("ntranch", None, None, &[], Some("wan-lightx2v")),
+    )
+    .unwrap();
+    assert_eq!(check(&unstamped, "lane_stamp").verdict, Verdict::Deny);
+    assert_eq!(unstamped.overall, Verdict::Deny);
+
+    let unclear = decide_upload(
+        &enforce_pack,
+        &asset(
+            "ntranch",
+            Some("ntranch/atelier"),
+            None,
+            &[],
+            Some("illustrious"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(check(&unclear, "license_record").verdict, Verdict::Deny);
+    assert_eq!(unclear.overall, Verdict::Deny);
+}
+
+#[test]
+fn adversarial_cli_check_upload_enforce_deny_exits_3() {
+    use std::io::Write;
+    let dir = temp_dir("upload-cli");
+    let config = dir.join("config.json");
+    std::fs::write(&config, r#"{"modes":{"license_record":"enforce"}}"#).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_pratique"))
+        .arg("--pack")
+        .arg(common::manifest_dir().join("packs").join("ntranch"))
+        .arg("--config")
+        .arg(&config)
+        .arg("check-upload")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"lane":"ntranch","stamp":"ntranch/atelier","family":"illustrious"}"#)
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["overall"], "deny");
+}
+
+#[test]
+fn adversarial_asset_audit_log_contains_hash_never_raw_metadata() {
+    let log = temp_dir("asset-audit").join("audit.jsonl");
+    let gate = Gate::new(load("ntranch", &[]), log.clone());
+    let secret = "ZXQW-secret-model-9182";
+    let frame = json!({
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {
+            "name": "pratique_check_asset",
+            "arguments": {
+                "lane": "ntranch",
+                "stamp": "ntranch/atelier",
+                "character": "Vivienne",
+                "models": ["vivienne-chibi", "vivienne-mature", secret]
+            }
+        }
+    });
+    let responses = run_mcp(&gate, &format!("{frame}\n"));
+    assert_eq!(responses[0]["result"]["isError"], false);
+    let subject = asset(
+        "ntranch",
+        Some("ntranch/atelier"),
+        Some("Vivienne"),
+        &["vivienne-chibi", "vivienne-mature", secret],
+        None,
+    );
+    let log_text = std::fs::read_to_string(&log).unwrap();
+    assert!(log_text.contains(&subject.audit_hash()));
+    assert!(log_text.contains("\"check_id\":\"two_model\""));
+    assert!(
+        !log_text.contains(secret),
+        "raw asset metadata must never be logged"
+    );
+    assert!(
+        !log_text.contains("Vivienne"),
+        "raw asset metadata must never be logged"
+    );
+}
+
+#[test]
+fn adversarial_asset_subject_oversize_is_explicit_error() {
+    let huge = vec!["x".repeat(pratique::core::SUBJECT_BYTES_MAX)];
+    let built = AssetSubject::new("ntranch".to_string(), None, None, huge.clone(), None);
+    assert!(built.is_err(), "constructor must reject oversize subjects");
+    let pack = load("ntranch", &[]);
+    let manual = AssetSubject {
+        lane: "ntranch".to_string(),
+        stamp: None,
+        character: None,
+        models: huge,
+        family: None,
+    };
+    assert!(
+        decide_upload(&pack, &manual).is_err(),
+        "decide_upload must reject oversize subjects"
+    );
+}
+
+#[test]
+fn adversarial_malformed_asset_pack_data_is_startup_error() {
+    let modes = std::collections::BTreeMap::new();
+    // Duplicate model id inside one character's canonical set.
+    let dir = temp_dir("badmodels");
+    std::fs::write(
+        dir.join("pack.json"),
+        json!({
+            "pack_id": "broken", "lane": "ntranch", "version": "0",
+            "checks": [{
+                "id": "two_model", "type": "two_model",
+                "models_file": "models.json",
+                "applies_to": { "lanes": ["ntranch"], "kinds": ["asset"] }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("models.json"),
+        r#"{"Vivienne":["vivienne-chibi","Vivienne Chibi"]}"#,
+    )
+    .unwrap();
+    assert!(load_pack(&dir, &modes).is_err());
+
+    // Unknown license status spelling.
+    let dir = temp_dir("badlicense");
+    std::fs::write(
+        dir.join("pack.json"),
+        json!({
+            "pack_id": "broken", "lane": "ntranch", "version": "0",
+            "checks": [{
+                "id": "license_record", "type": "license_record",
+                "licenses_file": "licenses.json",
+                "applies_to": { "lanes": ["ntranch"], "kinds": ["upload"] }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("licenses.json"),
+        r#"[{"family":"fam","status":"probably-fine"}]"#,
+    )
+    .unwrap();
+    assert!(load_pack(&dir, &modes).is_err());
+
+    // Empty profiles file.
+    let dir = temp_dir("badprofiles");
+    std::fs::write(
+        dir.join("pack.json"),
+        json!({
+            "pack_id": "broken", "lane": "ntranch", "version": "0",
+            "checks": [{
+                "id": "lane_stamp", "type": "lane_stamp",
+                "profiles_file": "profiles.json",
+                "applies_to": { "lanes": ["ntranch"], "kinds": ["asset"] }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("profiles.json"), "[]").unwrap();
+    assert!(load_pack(&dir, &modes).is_err());
+}
+
+#[test]
+fn adversarial_mcp_check_asset_bad_arguments_error_and_server_survives() {
+    let gate = Gate::new(
+        load("ntranch", &[]),
+        temp_dir("badasset").join("audit.jsonl"),
+    );
+    let bad_purpose = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "pratique_check_asset",
+            "arguments": { "lane": "ntranch", "purpose": "sideways" }
+        }
+    });
+    let bad_models = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "pratique_check_asset",
+            "arguments": { "lane": "ntranch", "models": "not-an-array" }
+        }
+    });
+    let ping = json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" });
+    let responses = run_mcp(&gate, &format!("{bad_purpose}\n{bad_models}\n{ping}\n"));
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[0]["result"]["isError"], true);
+    assert_eq!(responses[1]["result"]["isError"], true);
+    assert_eq!(responses[2]["result"], json!({}));
+}
+
+#[test]
+fn adversarial_pack_isolation_qompass_ignores_asset_rules() {
+    // Even maximally suspicious asset metadata means nothing to a pack
+    // that declares no asset checks.
+    let pack = load("qompass", &[]);
+    let decision = decide_upload(
+        &pack,
+        &asset(
+            "qompass",
+            Some("qompass/whatever"),
+            Some("Nobody"),
+            &["third", "models", "galore"],
+            Some("illustrious"),
+        ),
+    )
+    .unwrap();
+    assert!(decision.checks.is_empty());
+    assert_eq!(decision.overall, Verdict::Allow);
 }

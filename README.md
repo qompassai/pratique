@@ -6,15 +6,21 @@ pack's checks; every decision is written to the pack's own append-only
 audit log. The engine contains no lane- or content-specific logic —
 everything rule-like is pack data.
 
-Domain: text gate checks (`cast_law`, `name_rule`, `term_list`).
-Tool surface: 2 MCP tools. S1 boundary below.
+Domains: text gate checks (`cast_law`, `name_rule`, `term_list`) and
+asset gate checks (`lane_stamp`, `two_model`, `license_record`).
+Tool surface: 3 MCP tools. Stage boundary below.
 
 ## Contracts
 
 - `decide(pack, subject) -> GateDecision` is pure: no I/O, no clock, no
-  hidden state. Same pack + same subject = same verdict.
+  hidden state. Same pack + same subject = same verdict. Asset subjects
+  have their own entry points (`decide_asset`, `decide_upload`) over
+  the same verdict types; a decision lists only the checks of its own
+  subject family.
 - Subjects over **1,048,576 bytes** are an explicit error, never a
-  silent truncation. Empty subjects are valid and pass every check.
+  silent truncation. (Asset subjects are measured over their canonical
+  JSON form — the same bytes the audit hash covers.) Empty text
+  subjects are valid and pass every check.
 - A pack that is missing, malformed, or carries an empty rule file
   fails at startup. Nothing ever runs on a silent empty ruleset.
 - Per-check modes: `audit` (findings report `would_deny: true`, overall
@@ -67,15 +73,51 @@ Each `checks[]` entry:
 | field | meaning |
 |---|---|
 | `id` | check identifier in verdicts (e.g. `cast_law`) |
-| `type` | implementation: `cast_law`, `name_rule`, or `term_list` |
+| `type` | implementation: `cast_law`, `name_rule`, `term_list`, `lane_stamp`, `two_model`, or `license_record` |
 | `enabled` | disabled checks are listed in status, never evaluated |
 | `mode` | `audit` (default) or `enforce` |
-| `applies_to.lanes` / `applies_to.kinds` | subject tags the check applies to; `"*"` or an absent list matches everything |
-| data fields | `cast_law`: `allowed_names_file` + `denied_names_file`; `name_rule`: `tokens_file`; `term_list`: `terms_file` |
+| `applies_to.lanes` / `applies_to.kinds` | subject tags the check applies to; `"*"` or an absent list matches everything. Text checks scope to text kinds (`strobe`, `generic`, `estate-docs`); asset checks scope to `asset` (registration) and/or `upload` |
+| data fields | `cast_law`: `allowed_names_file` + `denied_names_file`; `name_rule`: `tokens_file`; `term_list`: `terms_file`; `lane_stamp`: `profiles_file`; `two_model`: `models_file`; `license_record`: `licenses_file` |
 
-Data files are JSON arrays of strings. Every entry must normalize to at
-least one token, and no data file may be empty. New packs are new data;
-new check *types* are new code.
+Text data files are JSON arrays of strings. Asset data files:
+`profiles_file` is a JSON array of profile names; `models_file` is a
+JSON object mapping each character name to its canonical model
+identifiers; `licenses_file` is a JSON array of
+`{family, status, basis?}` objects with `status` one of `clear`,
+`blocked`, `undetermined`. Every entry must normalize to at least one
+token, no data file may be empty, and duplicates after normalization
+are load errors. New packs are new data; new check *types* are new code.
+
+### Asset subjects and the asset checks
+
+An asset subject is structured metadata, not prose: `lane`, plus
+optional `stamp`, `character`, `models[]`, and `family`. Identifiers
+(character names, model ids, families, stamp segments) compare by
+**identity key** — normalized tokens concatenated — so capitalization
+and punctuation respellings neither evade a check nor falsely fail one
+(`Vivienne` ≡ `VIVIENNE`; `vivienne-mature` ≡ `VIVIENNE MATURE`).
+
+- **`lane_stamp`** — the claimed stamp must be present, of the form
+  `<lane>/<profile>`, with the lane segment equal to the pack's lane
+  and the profile among the pack's declared profiles. Reason codes:
+  `LANE_STAMP_MISSING`, `LANE_STAMP_MALFORMED`,
+  `LANE_STAMP_LANE_MISMATCH`, `LANE_STAMP_PROFILE_UNKNOWN`.
+- **`two_model`** — an asset naming a character must reference exactly
+  the canonical model set the pack declares for that character (in the
+  ntranch pack: the chibi base + the one adult model, per the
+  two-model rule). Applies only when a character is named. Reason
+  codes: `TWO_MODEL_UNKNOWN_CHARACTER`, `TWO_MODEL_UNKNOWN_MODEL`,
+  `TWO_MODEL_MISSING_MODEL`.
+- **`license_record`** — the upload gate's Q-ATELIER-6 check: the
+  asset's model/dataset `family` must have a determination on record
+  in the pack, and that determination must be `clear`. Reason codes:
+  `LICENSE_FAMILY_MISSING`, `LICENSE_RECORD_MISSING`,
+  `LICENSE_NOT_CLEAR`.
+
+For asset checks, `matched_terms` carries the offending subject values
+(the claimed stamp, unknown/missing model ids, the family and its
+recorded status), and a verdict may carry several reason codes — one
+per violation class found.
 
 ### Authoring a new pack
 
@@ -91,7 +133,11 @@ new check *types* are new code.
   cast denied in `strobe`-kind ntranch subjects), `name_rule` (full
   owner-name forms denied in ntranch subjects; bare `Matt`/`Porter`
   never match), `blocklist` (the 12-term list, lifted verbatim from
-  `BLOCKLIST_TERMS` in `legal-nsfw-scraper/src/lib.rs`).
+  `BLOCKLIST_TERMS` in `legal-nsfw-scraper/src/lib.rs`), `lane_stamp`
+  (stamp form `<lane>/<profile>`; profiles = the brief's named ntranch
+  producers), `two_model` (canonical sets for the ten Strobe heroines
+  from CHARACTERS.md, names only), `license_record` (determinations
+  from the estate HF review and the Q-ATELIER-6 state).
 - **qompass**: the same implementations as data — `name_rule` over
   `estate-docs` subjects (the estate-wide name-scrub rule) and a
   `terminology` term list carrying the `clean room` variants the Owner
@@ -103,7 +149,16 @@ new check *types* are new code.
 pratique [--pack DIR] [--config FILE] serve        # MCP stdio (default)
 pratique [--pack DIR] [--config FILE] status       # gate status JSON
 pratique [--pack DIR] [--config FILE] check-text --lane ntranch --kind strobe < file
+pratique [--pack DIR] [--config FILE] check-asset  < asset.json   # registration gate
+pratique [--pack DIR] [--config FILE] check-upload < asset.json   # upload gate; exit 3 on deny
 ```
+
+`check-asset` / `check-upload` read one asset subject as JSON
+(`{"lane": "...", "stamp": "...", "character": "...", "models": [...],
+"family": "..."}` — only `lane` is required) and print the verdict
+JSON. `check-upload` exits **3** when the overall verdict is deny, so
+an upload path can branch on the exit code; malformed input exits 2.
+Uploads never fail-open.
 
 Pack resolution: `--pack` > `PRATIQUE_PACK` > config `pack_dir` >
 `packs/ntranch`. Audit log: config `audit_log` > `PRATIQUE_AUDIT_LOG` >
@@ -128,18 +183,30 @@ failures of well-formed calls return tool results with `isError: true`.
 | tool | annotations | contract |
 |---|---|---|
 | `pratique_check_text` | readOnly false (writes audit), destructive false, idempotent true (the decision is pure; the audit append is bookkeeping) | `{text, lane: ntranch\|qompass, kind: strobe\|generic\|estate-docs}` → per-check verdicts with modes, `would_deny`, reason codes, matched rule terms |
+| `pratique_check_asset` | readOnly false (writes audit), destructive false, idempotent true | `{lane, purpose?: asset\|upload, stamp?, character?, models?, family?}` → per-check verdicts for the asset family; `purpose: upload` is the upload gate |
 | `pratique_gate_status` | readOnly true, destructive false, idempotent true | pack identity, check wiring and modes, rule provenance with per-file SHA-256 |
 
-Role-shaped grouping (trigger-scoped loading): one group, *gate* —
-both tools; the surface is the domain.
+`pratique_check_asset` is a separate tool rather than an extension of
+`pratique_check_text` for a stated reason: asset subjects are
+structured metadata, and the text tool's contract (required `text`,
+text kind tags, `additionalProperties: false`) cannot express them
+without going optional-everything and blurring both contracts. One
+asset tool covers both S2 registration and S3 upload purposes.
 
-Release record (S1): client matrix — MCP Inspector **not run**, rose
+Role-shaped grouping (trigger-scoped loading): one group, *gate* —
+all three tools; the surface is the domain.
+
+Release record: client matrix — MCP Inspector **not run**, rose
 **not run**, phlow **not run**; the surface is verified by the crate's
 own protocol tests only. Named here rather than upgraded after the fact.
 
-## S1 boundary
+## Stage boundary
 
-In: pure `decide()` core, pack loader, the three check kinds, audit
-log, MCP server, CLI. Out (later stages): lane-stamp verification,
-two-model rule, upload gate (S2/S3), commit-message subjects, any
-network transport.
+In (S1): pure `decide()` core, pack loader, the three text check
+kinds, audit log, MCP server, CLI. In (S2): asset subjects, the
+`lane_stamp` and `two_model` check kinds, the `check-asset` CLI.
+In (S3): the `license_record` check kind, the upload gate
+(`decide_upload`, `check-upload`, `pratique_check_asset` with
+`purpose: upload`). Out (later stages): commit-message subjects, any
+network transport, any consumer-side wiring (atelier / corpus factory
+/ HF upload path call the gate; the gate does not call them).

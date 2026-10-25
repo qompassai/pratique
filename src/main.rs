@@ -5,6 +5,12 @@
 //!   (the default when no subcommand is given).
 //! - `pratique [--pack DIR] [--config FILE] check-text --lane L --kind K`
 //!   — read a subject from stdin, print the verdict JSON.
+//! - `pratique [--pack DIR] [--config FILE] check-asset` — read an asset
+//!   subject as JSON from stdin, print the registration verdict JSON.
+//! - `pratique [--pack DIR] [--config FILE] check-upload` — read an asset
+//!   subject as JSON from stdin, print the upload-gate verdict JSON.
+//!   Exits 3 when the overall verdict is deny, so an upload path can
+//!   branch on the exit code; uploads never fail-open.
 //! - `pratique [--pack DIR] [--config FILE] status` — print gate status.
 //!
 //! Startup is fail-closed: an unloadable pack or config exits nonzero
@@ -17,10 +23,25 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use pratique::config::Config;
-use pratique::core::{Subject, decide};
+use pratique::core::{AssetSubject, Subject, Verdict, decide, decide_asset, decide_upload};
 use pratique::mcp::Gate;
 use pratique::rules::{load_pack, sha256_hex};
 use pratique::{audit, status};
+
+/// JSON shape of an asset subject on stdin (`check-asset`/`check-upload`).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssetArgs {
+    lane: String,
+    #[serde(default)]
+    stamp: Option<String>,
+    #[serde(default)]
+    character: Option<String>,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    family: Option<String>,
+}
 
 fn fail(message: &str) -> ExitCode {
     eprintln!("pratique: {message}");
@@ -121,6 +142,57 @@ fn run_check_text(cli: &Cli, pack: &pratique::rules::LoadedPack, audit_log: &Pat
     }
 }
 
+fn run_check_asset(pack: &pratique::rules::LoadedPack, audit_log: &Path, upload: bool) -> ExitCode {
+    // Read generously (twice the canonical bound): escaped or padded
+    // JSON is larger than the canonical form AssetSubject enforces.
+    let limit = pratique::core::SUBJECT_BYTES_MAX as u64 * 2 + 1;
+    let mut bytes = Vec::new();
+    if let Err(err) = std::io::stdin().lock().take(limit).read_to_end(&mut bytes) {
+        return fail(&format!("cannot read stdin: {err}"));
+    }
+    let args: AssetArgs = match serde_json::from_slice(&bytes) {
+        Ok(args) => args,
+        Err(err) => return fail(&format!("asset subject is not valid JSON: {err}")),
+    };
+    if args.lane != "ntranch" && args.lane != "qompass" {
+        return fail(&format!("unknown lane: {}", args.lane));
+    }
+    let subject = match AssetSubject::new(
+        args.lane,
+        args.stamp,
+        args.character,
+        args.models,
+        args.family,
+    ) {
+        Ok(subject) => subject,
+        Err(err) => return fail(&err.to_string()),
+    };
+    let decided = if upload {
+        decide_upload(pack, &subject)
+    } else {
+        decide_asset(pack, &subject)
+    };
+    let decision = match decided {
+        Ok(decision) => decision,
+        Err(err) => return fail(&err.to_string()),
+    };
+    let records = audit::records_for(&decision, &subject.audit_hash(), &audit::now_timestamp());
+    if let Err(err) = audit::append_records(audit_log, &records) {
+        return fail(&format!("audit log write failed: {err}"));
+    }
+    match serde_json::to_string(&decision) {
+        Ok(text) => {
+            println!("{text}");
+            if upload && decision.overall == Verdict::Deny {
+                ExitCode::from(3)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(err) => fail(&err.to_string()),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_cli(&args) {
@@ -154,8 +226,10 @@ fn main() -> ExitCode {
             }
         }
         "check-text" => run_check_text(&cli, &pack, &audit_log),
+        "check-asset" => run_check_asset(&pack, &audit_log, false),
+        "check-upload" => run_check_asset(&pack, &audit_log, true),
         other => fail(&format!(
-            "unknown subcommand {other:?}; expected serve, check-text, or status"
+            "unknown subcommand {other:?}; expected serve, check-text, check-asset, check-upload, or status"
         )),
     }
 }

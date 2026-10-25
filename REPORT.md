@@ -109,3 +109,131 @@ the CLI.
   intentionally untouched. Client-matrix runs (Inspector / rose /
   phlow) not performed in S1; the README's release record names them
   as not run.
+
+---
+
+# pratique S2/S3 — build report
+
+## What was built
+
+S2 (asset checks) and S3 (upload gate) on the S1 engine, without
+changing any S1 contract: two new subject-family entry points
+(`decide_asset`, `decide_upload`) over the same `GateDecision` /
+`CheckVerdict` types, three new check kinds, one new MCP tool, two new
+CLI subcommands. The core stays pure and the engine stays content-free:
+every S2/S3 rule is pack data, and the qompass pack — which declares
+no asset checks — proves it (asset decisions there list zero checks).
+
+- **Asset subjects** (`src/core.rs`): `AssetSubject { lane, stamp?,
+  character?, models[], family? }`, separate from the text `Subject`
+  because asset metadata is structured, not prose. Size bound is the
+  same 1 MiB, measured over the canonical JSON form; the audit hash
+  is the SHA-256 of that canonical form, so the log still stores a
+  hash and never raw metadata (test-asserted with a secret marker in
+  the model list). A decision lists only its own family's checks.
+- **`lane_stamp`** — the claimed stamp must be present, of the form
+  `<lane>/<profile>`, lane segment equal to the pack's lane, profile
+  among the pack's declared `profiles_file` entries. Reason codes:
+  `LANE_STAMP_MISSING`, `LANE_STAMP_MALFORMED`,
+  `LANE_STAMP_LANE_MISMATCH`, `LANE_STAMP_PROFILE_UNKNOWN`.
+- **`two_model`** — an asset naming a character must reference exactly
+  the canonical set the pack declares for that character; an unnamed
+  character makes the check not applicable; an unresolvable character
+  is a finding, not a pass. Reason codes:
+  `TWO_MODEL_UNKNOWN_CHARACTER`, `TWO_MODEL_UNKNOWN_MODEL`,
+  `TWO_MODEL_MISSING_MODEL`. For asset checks, `matched_terms`
+  carries the offending subject values, and a verdict may carry
+  several reason codes (one per violation class).
+- **`license_record`** (S3) — the Q-ATELIER-6 check as a check kind:
+  the upload's `family` must have a determination on record in the
+  pack's `licenses_file`, and it must be `clear`. Reason codes:
+  `LICENSE_FAMILY_MISSING`, `LICENSE_RECORD_MISSING`,
+  `LICENSE_NOT_CLEAR`. Uploads never fail-open: missing family,
+  missing record, blocked and undetermined records are all findings.
+- **Identifier comparison by identity key** (`Phrase::key`, new):
+  normalized tokens concatenated. `Vivienne` ≡ `VIVIENNE`,
+  `vivienne-mature` ≡ `VIVIENNE MATURE`, and a well-formed stamp for
+  the *other* lane still fails — respellings neither evade nor
+  false-fire.
+- **Loaders stay fail-closed**: the three new data files validate at
+  startup (empty file, entry normalizing to nothing, duplicates after
+  normalization, unknown license status, character with no models —
+  all startup errors, test-covered).
+
+## Surfaces
+
+- MCP: **one new tool**, `pratique_check_asset` — with the stated
+  reason the brief asked for: asset subjects are structured metadata,
+  and the text tool's contract (required `text`, text kind tags,
+  `additionalProperties: false`) cannot express them without going
+  optional-everything and blurring both contracts. `purpose: "asset"`
+  runs the registration checks; `purpose: "upload"` runs the upload
+  gate including the license check. Tool count 2 → 3; schemas and
+  annotations from birth, same as S1.
+- CLI: `check-asset` and `check-upload` read one asset subject as
+  JSON from stdin (only `lane` required; unknown fields rejected).
+  `check-upload` exits **3** on an overall deny so an upload path can
+  branch on the exit code; malformed input exits 2.
+- Status: new check types report with an `asset_entries` count
+  (profiles / characters / licenses per check); all three new data
+  files appear in rule provenance with SHA-256 + entry counts.
+
+## Pack data added (ntranch, version 1.0.0 → 1.1.0)
+
+- `lane_profiles.json` — `atelier`, `corpus-factory`, `rose` (the
+  brief's named ntranch producers).
+- `character_models.json` — the ten Strobe heroines from
+  `~/.GH/NTRanch/Strobe/CHARACTERS.md` (read via primo; names only —
+  nothing keyed to Light Show names; an adversarial test asserts a
+  Light Show character name resolves to `TWO_MODEL_UNKNOWN_CHARACTER`),
+  each with `<name>-chibi` + `<name>-mature`.
+- `license_records.json` — `wan-lightx2v`: clear (Apache-2.0,
+  byte-identical to upstream; estate HF review 2026-10-25);
+  `illustrious`: undetermined (Q-ATELIER-6 read outstanding);
+  `pony-diffusion-v6-xl`: blocked (third-party checkpoint; estate
+  never-uploadable rule). One of each status, deliberately: the gate's
+  three license paths are all exercised against shipped data.
+
+## Gates (cargo +1.99.0, rustc 1.99.0 b940084d7)
+
+- `cargo build` — ok (dev profile, 0 errors)
+- `cargo fmt --check` — ok (after one `cargo fmt` pass)
+- `cargo clippy --all-targets -- -D warnings` — ok, zero warnings
+- `cargo test` — **65 passed, 0 failed**: 29 validation + 36
+  adversarial (S1 was 16 + 18; S2/S3 adds 13 validation + 18
+  adversarial and updates 3 S1 tests for the grown surface: pack
+  check count 3 → 6, status check count, tools/list 2 → 3)
+
+Live smoke beyond the test suite: `check-upload` against the shipped
+ntranch pack on an asset with a third Vivienne model and family
+`illustrious` reported both findings in audit mode
+(`TWO_MODEL_UNKNOWN_MODEL` on `vivienne-alt`; `LICENSE_NOT_CLEAR`
+with `illustrious`/`undetermined`) with overall `allow`; the clean
+counterpart passed with exit 0. The enforce path and the exit-3
+contract are covered by tests (config-flipped `license_record`).
+
+## Decisions and deviations
+
+- **Asset subjects are a second subject type**, not extra fields on
+  the text `Subject`: text checks keep their exact S1 semantics, and
+  each `decide*` entry point lists only its family's checks (pinned
+  by a validation test on both sides).
+- **Stamp format is builder-authored pack data.** The brief states
+  atelier already stamps assets, but no stamp format or profile list
+  exists anywhere on record (searched the workspace). The
+  `<lane>/<profile>` form and the profile list are therefore pack
+  data — trivially editable when atelier's real stamp is known — and
+  the pack manifest's provenance says so in plain words.
+- **Model id spellings are builder-authored pack data.** CHARACTERS.md
+  names the cast but declares no model ids; the ids follow the
+  two-model rule's own vocabulary (chibi base + one adult "mature"
+  model, Owner 2026-10-06). If the catalog settles on different ids,
+  only `character_models.json` changes.
+- **The engine never hardcodes "two".** The two-model check demands
+  exact equality with the pack-declared set; the count lives in data.
+- **Modes unchanged in posture**: all three new checks ship `audit`;
+  flips remain config-only (pack data, config file, env), per the
+  standing Owner-word rule. The exit-3 CLI contract is not a mode —
+  it reports the overall verdict, whatever the modes produced.
+- Client-matrix runs (Inspector / rose / phlow) still not performed;
+  the README's release record continues to name them as not run.
