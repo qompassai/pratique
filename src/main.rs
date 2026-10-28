@@ -18,7 +18,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -206,11 +206,7 @@ fn main() -> ExitCode {
     match cli.subcommand.as_str() {
         "serve" => {
             let gate = Gate::new(pack, audit_log);
-            let stdin = std::io::stdin();
-            let reader = BufReader::new(stdin.lock());
-            let stdout = std::io::stdout();
-            let mut writer = stdout.lock();
-            match pratique::mcp::serve(reader, &mut writer, &gate) {
+            match pratique::mcp::serve_stdio(gate) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => fail(&format!("transport failure: {err}")),
             }

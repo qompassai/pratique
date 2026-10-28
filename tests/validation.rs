@@ -3,26 +3,22 @@
 #[allow(dead_code)]
 mod common;
 
-use std::io::Cursor;
 use std::process::{Command, Stdio};
 
 use pratique::core::{Verdict, decide, decide_asset, decide_upload};
-use pratique::mcp::{Gate, serve};
+use pratique::mcp::Gate;
 use pratique::rules::Mode;
 use pratique::status::gate_status;
 use serde_json::{Value, json};
 
 use common::{asset, check, load, subject, temp_dir};
 
-fn run_mcp(gate: &Gate, input: &str) -> Vec<Value> {
-    let mut out: Vec<u8> = Vec::new();
-    serve(Cursor::new(input.as_bytes().to_vec()), &mut out, gate)
-        .unwrap_or_else(|err| panic!("serve must not fail: {err}"));
-    String::from_utf8(out)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+/// Domain-level tool dispatch: the framing half of the old wire
+/// harness (era admission, JSON-RPC envelopes) is covered by the
+/// binary-level battery in tests/era.rs since the rmcp migration;
+/// these tests assert the payloads the framing carries.
+fn call_tool(gate: &Gate, name: &str, arguments: Value) -> Result<Value, String> {
+    gate.call_tool(name, &arguments)
 }
 
 fn test_gate(pack_name: &str) -> Gate {
@@ -169,25 +165,12 @@ fn validation_gate_status_reports_pack_and_provenance() {
 }
 
 #[test]
-fn validation_mcp_initialize_handshake() {
-    let gate = test_gate("ntranch");
-    let responses = run_mcp(
-        &gate,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n",
-    );
-    assert_eq!(responses.len(), 1);
-    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "pratique");
-    assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
-}
-
-#[test]
 fn validation_mcp_tools_list_surface() {
-    let gate = test_gate("ntranch");
-    let responses = run_mcp(
-        &gate,
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
-    );
-    let tools = responses[0]["result"]["tools"].as_array().unwrap();
+    // The authored definitions are the surface: the rmcp handler
+    // converts them mechanically, and tests/era.rs proves the wire
+    // list equals them byte for byte.
+    let definitions = Gate::tool_definitions();
+    let tools = definitions.as_array().unwrap();
     assert_eq!(tools.len(), 3);
     for tool in tools {
         let schema = &tool["inputSchema"];
@@ -212,36 +195,14 @@ fn validation_mcp_tools_list_surface() {
 #[test]
 fn validation_mcp_tools_call_clean_text_allows() {
     let gate = test_gate("ntranch");
-    let frame = json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-            "name": "pratique_check_text",
-            "arguments": { "text": "Vivienne hums a low note.", "lane": "ntranch", "kind": "strobe" }
-        }
-    });
-    let responses = run_mcp(&gate, &format!("{frame}\n"));
-    assert_eq!(responses[0]["result"]["isError"], false);
-    assert_eq!(
-        responses[0]["result"]["structuredContent"]["overall"],
-        "allow"
-    );
-    assert_eq!(
-        responses[0]["result"]["structuredContent"]["pack_id"],
-        "ntranch"
-    );
-}
-
-#[test]
-fn validation_mcp_ping_responds() {
-    let gate = test_gate("ntranch");
-    let responses = run_mcp(
+    let payload = call_tool(
         &gate,
-        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n",
-    );
-    assert_eq!(responses.len(), 1);
-    assert_eq!(responses[0]["result"], json!({}));
+        "pratique_check_text",
+        json!({ "text": "Vivienne hums a low note.", "lane": "ntranch", "kind": "strobe" }),
+    )
+    .expect("clean text must not error");
+    assert_eq!(payload["overall"], "allow");
+    assert_eq!(payload["pack_id"], "ntranch");
 }
 
 #[test]
@@ -456,23 +417,17 @@ fn validation_asset_subject_hash_is_deterministic() {
 #[test]
 fn validation_mcp_check_asset_happy_path() {
     let gate = test_gate("ntranch");
-    let frame = json!({
-        "jsonrpc": "2.0",
-        "id": 11,
-        "method": "tools/call",
-        "params": {
-            "name": "pratique_check_asset",
-            "arguments": {
-                "lane": "ntranch",
-                "stamp": "ntranch/atelier",
-                "character": "Sadie",
-                "models": ["sadie-chibi", "sadie-mature"]
-            }
-        }
-    });
-    let responses = run_mcp(&gate, &format!("{frame}\n"));
-    assert_eq!(responses[0]["result"]["isError"], false);
-    let content = &responses[0]["result"]["structuredContent"];
+    let content = call_tool(
+        &gate,
+        "pratique_check_asset",
+        json!({
+            "lane": "ntranch",
+            "stamp": "ntranch/atelier",
+            "character": "Sadie",
+            "models": ["sadie-chibi", "sadie-mature"]
+        }),
+    )
+    .expect("clean asset must not error");
     assert_eq!(content["overall"], "allow");
     assert_eq!(content["subject_kind"], "asset");
 }
@@ -480,23 +435,17 @@ fn validation_mcp_check_asset_happy_path() {
 #[test]
 fn validation_mcp_check_asset_upload_purpose() {
     let gate = test_gate("ntranch");
-    let frame = json!({
-        "jsonrpc": "2.0",
-        "id": 12,
-        "method": "tools/call",
-        "params": {
-            "name": "pratique_check_asset",
-            "arguments": {
-                "lane": "ntranch",
-                "purpose": "upload",
-                "stamp": "ntranch/atelier",
-                "family": "wan-lightx2v"
-            }
-        }
-    });
-    let responses = run_mcp(&gate, &format!("{frame}\n"));
-    assert_eq!(responses[0]["result"]["isError"], false);
-    let content = &responses[0]["result"]["structuredContent"];
+    let content = call_tool(
+        &gate,
+        "pratique_check_asset",
+        json!({
+            "lane": "ntranch",
+            "purpose": "upload",
+            "stamp": "ntranch/atelier",
+            "family": "wan-lightx2v"
+        }),
+    )
+    .expect("cleared upload must not error");
     assert_eq!(content["subject_kind"], "upload");
     assert_eq!(content["overall"], "allow");
 }

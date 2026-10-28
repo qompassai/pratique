@@ -1,20 +1,34 @@
-//! Hand-rolled MCP stdio server: newline-delimited JSON-RPC 2.0.
+//! MCP stdio surface: the gate's three tools over the rmcp SDK,
+//! behind the era guard ([`crate::guard`]), modern era only
+//! (2026-07-28) since v0.2.
 //!
 //! Contract:
-//! - Methods: `initialize`, `ping`, `tools/list`, `tools/call`.
-//!   Notifications (no `id`) are accepted and never answered.
-//! - Malformed frames get JSON-RPC errors; the server never panics and
-//!   keeps serving after a bad frame.
-//! - Execution failures of a well-formed call (bad arguments, oversize
-//!   subject, unwritable audit log) return a tool result with
-//!   `isError: true`; protocol faults return JSON-RPC errors.
-//! - Frames are bounded at [`FRAME_BYTES_MAX`]; an oversize frame is
-//!   consumed through its newline, answered with an error, and the
-//!   stream stays in sync.
+//! - The domain dispatch ([`Gate::call_tool`]) is unchanged from
+//!   the hand-rolled era: execution failures of a well-formed call
+//!   (bad arguments, oversize subject, unwritable audit log) return
+//!   a tool result with `isError: true` carrying the typed message;
+//!   successful calls return the decision payload as both the text
+//!   block (compact JSON, as the baseline served it) and
+//!   `structuredContent`.
+//! - Framing — era admission, malformed-frame errors, the frame
+//!   bound, notification handling — belongs to the guard and the
+//!   SDK; see [`crate::guard`] for the contract and its deltas
+//!   against the hand-rolled baseline.
+//! - The gate itself never panics on wire input: argument handling
+//!   is the same total, typed code the CLI exercises.
 
-use std::io::{BufRead, Write};
+use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
+    ServerConfig as RmcpServerConfig, Tool,
+};
+use rmcp::service::RequestContext;
+use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 
 use crate::audit;
@@ -23,10 +37,9 @@ use crate::rules::{LoadedPack, sha256_hex};
 use crate::status::gate_status;
 
 /// Maximum bytes in one JSON-RPC frame (subject bound plus envelope).
-pub const FRAME_BYTES_MAX: usize = 2 * 1_048_576;
-
-/// Protocol version answered when the client does not offer one.
-pub const PROTOCOL_VERSION: &str = "2024-11-05";
+/// The bound itself is owned by the era guard since v0.2; this name
+/// is kept as the surface's public handle on it.
+pub const FRAME_BYTES_MAX: usize = crate::guard::FRAME_BYTES_MAX;
 
 /// Server state: exactly one loaded pack and its audit log path.
 pub struct Gate {
@@ -128,231 +141,256 @@ impl Gate {
             .map_err(|err| format!("audit log write failed: {err}"))?;
         serde_json::to_value(&decision).map_err(|err| err.to_string())
     }
-}
 
-fn tool_definitions() -> Value {
-    json!([
-        {
-            "name": "pratique_check_text",
-            "description": "Run the loaded rule pack's text checks over one subject and return per-check verdicts. Writes an audit record (subject SHA-256 only, never raw text). In audit mode findings report would_deny and the overall verdict stays allow; in enforce mode findings deny.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "text": { "type": "string", "description": "Subject text, at most 1048576 bytes." },
-                    "lane": { "type": "string", "enum": ["ntranch", "qompass"], "description": "Subject lane tag." },
-                    "kind": { "type": "string", "enum": ["strobe", "generic", "estate-docs"], "description": "Subject kind tag; decides which checks apply." }
-                },
-                "required": ["text", "lane", "kind"],
-                "additionalProperties": false
-            },
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": true
-            }
-        },
-        {
-            "name": "pratique_check_asset",
-            "description": "Run the loaded rule pack's asset checks over one asset's structured metadata and return per-check verdicts. purpose \"asset\" runs the registration checks (lane stamp, two-model); purpose \"upload\" additionally runs the license record check and is the gate the upload path invokes before an upload. A separate tool from pratique_check_text because asset subjects are structured metadata, not text: the text tool's contract (required text, text kind tags) cannot express them without going optional-everything. Writes an audit record (subject SHA-256 only, never the raw metadata).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "lane": { "type": "string", "enum": ["ntranch", "qompass"], "description": "Subject lane tag." },
-                    "purpose": { "type": "string", "enum": ["asset", "upload"], "description": "Gate entry point: registration checks, or the upload gate. Default asset." },
-                    "stamp": { "type": "string", "description": "The lane/profile stamp the asset carries, spelled as carried. Omit when unstamped." },
-                    "character": { "type": "string", "description": "Character the asset names, if any. Omit for non-character assets." },
-                    "models": { "type": "array", "items": { "type": "string" }, "description": "Model identifiers the asset references." },
-                    "family": { "type": "string", "description": "Model/dataset family the asset derives from (upload gate). Omit when no family is claimed." }
-                },
-                "required": ["lane"],
-                "additionalProperties": false
-            },
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": true
-            }
-        },
-        {
-            "name": "pratique_gate_status",
-            "description": "Report the loaded pack: identity, lane, check wiring and modes, and rule provenance with per-file SHA-256 hashes.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {}
-            },
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true
-            }
+    /// Dispatch one tool call against the loaded pack. This is the
+    /// domain layer the hand-rolled transport called; its results
+    /// and error strings are the pre-migration contract, unchanged.
+    ///
+    /// # Errors
+    /// Returns the baseline's typed error strings (unknown tool,
+    /// unknown lane, missing argument, audit failure, …); the RPC
+    /// layer renders them as `isError` tool results.
+    pub fn call_tool(&self, name: &str, arguments: &Value) -> Result<Value, String> {
+        match name {
+            "pratique_gate_status" => Ok(self.status()),
+            "pratique_check_text" => self.check_text(arguments),
+            "pratique_check_asset" => self.check_asset(arguments),
+            _ => Err(format!("unknown tool: {name}")),
         }
-    ])
-}
-
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": { "code": code, "message": message }
-    })
-}
-
-fn rpc_result(id: Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
-}
-
-fn tool_result(payload: &Value, is_error: bool) -> Value {
-    let text = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "structuredContent": payload,
-        "isError": is_error
-    })
-}
-
-/// Handle one parsed frame. Returns `None` for notifications.
-fn handle_frame(gate: &Gate, frame: &Value) -> Option<Value> {
-    let id = frame.get("id").cloned();
-    let method = frame.get("method").and_then(Value::as_str);
-    let Some(method) = method else {
-        return id.map(|id| rpc_error(id, -32600, "invalid request: missing method"));
-    };
-    match method {
-        "initialize" => {
-            let offered = frame
-                .get("params")
-                .and_then(|params| params.get("protocolVersion"))
-                .and_then(Value::as_str)
-                .unwrap_or(PROTOCOL_VERSION);
-            Some(rpc_result(
-                id.unwrap_or(Value::Null),
-                json!({
-                    "protocolVersion": offered,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "pratique",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }),
-            ))
-        }
-        "ping" => Some(rpc_result(id.unwrap_or(Value::Null), json!({}))),
-        "tools/list" => Some(rpc_result(
-            id.unwrap_or(Value::Null),
-            json!({ "tools": tool_definitions() }),
-        )),
-        "tools/call" => Some(handle_tools_call(gate, frame, id.unwrap_or(Value::Null))),
-        _ => id.map(|id| rpc_error(id, -32601, "method not found")),
     }
-}
 
-fn handle_tools_call(gate: &Gate, frame: &Value, id: Value) -> Value {
-    let params = frame.get("params");
-    let name = params
-        .and_then(|params| params.get("name"))
-        .and_then(Value::as_str);
-    let Some(name) = name else {
-        return rpc_error(id, -32602, "invalid params: missing tool name");
-    };
-    let arguments = params
-        .and_then(|params| params.get("arguments"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    match name {
-        "pratique_gate_status" => rpc_result(id, tool_result(&gate.status(), false)),
-        "pratique_check_text" => match gate.check_text(&arguments) {
-            Ok(decision) => rpc_result(id, tool_result(&decision, false)),
-            Err(message) => rpc_result(id, tool_result(&json!({ "error": message }), true)),
-        },
-        "pratique_check_asset" => match gate.check_asset(&arguments) {
-            Ok(decision) => rpc_result(id, tool_result(&decision, false)),
-            Err(message) => rpc_result(id, tool_result(&json!({ "error": message }), true)),
-        },
-        _ => rpc_error(id, -32602, "unknown tool"),
-    }
-}
-
-enum Frame {
-    Line(Vec<u8>),
-    TooLarge,
-    Eof,
-}
-
-/// Read one newline-terminated frame with bounded memory: bytes past the
-/// bound are consumed and discarded so the stream stays in sync.
-fn read_frame<R: BufRead>(reader: &mut R) -> std::io::Result<Frame> {
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut too_large = false;
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return Ok(if too_large {
-                Frame::TooLarge
-            } else if buffer.is_empty() {
-                Frame::Eof
-            } else {
-                Frame::Line(buffer)
-            });
-        }
-        if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
-            if !too_large {
-                if buffer.len() + position > FRAME_BYTES_MAX {
-                    too_large = true;
-                } else {
-                    buffer.extend_from_slice(&available[..position]);
+    /// The served tool definitions, exactly as authored: full
+    /// schemas with explicit `properties` and annotations from
+    /// birth. The rmcp handler converts these values mechanically,
+    /// so the wire payload cannot drift from this source.
+    #[must_use]
+    pub fn tool_definitions() -> Value {
+        json!([
+            {
+                "name": "pratique_check_text",
+                "description": "Run the loaded rule pack's text checks over one subject and return per-check verdicts. Writes an audit record (subject SHA-256 only, never raw text). In audit mode findings report would_deny and the overall verdict stays allow; in enforce mode findings deny.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "Subject text, at most 1048576 bytes." },
+                        "lane": { "type": "string", "enum": ["ntranch", "qompass"], "description": "Subject lane tag." },
+                        "kind": { "type": "string", "enum": ["strobe", "generic", "estate-docs"], "description": "Subject kind tag; decides which checks apply." }
+                    },
+                    "required": ["text", "lane", "kind"],
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true
+                }
+            },
+            {
+                "name": "pratique_check_asset",
+                "description": "Run the loaded rule pack's asset checks over one asset's structured metadata and return per-check verdicts. purpose \"asset\" runs the registration checks (lane stamp, two-model); purpose \"upload\" additionally runs the license record check and is the gate the upload path invokes before an upload. A separate tool from pratique_check_text because asset subjects are structured metadata, not text: the text tool's contract (required text, text kind tags) cannot express them without going optional-everything. Writes an audit record (subject SHA-256 only, never the raw metadata).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "lane": { "type": "string", "enum": ["ntranch", "qompass"], "description": "Subject lane tag." },
+                        "purpose": { "type": "string", "enum": ["asset", "upload"], "description": "Gate entry point: registration checks, or the upload gate. Default asset." },
+                        "stamp": { "type": "string", "description": "The lane/profile stamp the asset carries, spelled as carried. Omit when unstamped." },
+                        "character": { "type": "string", "description": "Character the asset names, if any. Omit for non-character assets." },
+                        "models": { "type": "array", "items": { "type": "string" }, "description": "Model identifiers the asset references." },
+                        "family": { "type": "string", "description": "Model/dataset family the asset derives from (upload gate). Omit when no family is claimed." }
+                    },
+                    "required": ["lane"],
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true
+                }
+            },
+            {
+                "name": "pratique_gate_status",
+                "description": "Report the loaded pack: identity, lane, check wiring and modes, and rule provenance with per-file SHA-256 hashes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true
                 }
             }
-            reader.consume(position + 1);
-            return Ok(if too_large {
-                Frame::TooLarge
-            } else {
-                Frame::Line(buffer)
-            });
-        }
-        if !too_large {
-            if buffer.len() + available.len() > FRAME_BYTES_MAX {
-                too_large = true;
-                buffer.clear();
-            } else {
-                buffer.extend_from_slice(available);
-            }
-        }
-        let consumed = available.len();
-        reader.consume(consumed);
+        ])
     }
 }
 
-/// Serve MCP over stdio until EOF. Per-frame failures are answered, never
-/// propagated; only transport I/O failures end the loop.
+// ---------------------------------------------------------------------------
+// rmcp handler (v0.2): framing only. The gate logic above — pack
+// loading, decide(), audit — is untouched by the SDK swap.
+// ---------------------------------------------------------------------------
+
+/// The rmcp handler: a thin framing shell over [`Gate`]. The gate
+/// is immutable after load (one pack, one audit path; `decide()`
+/// is pure and the audit append is file bookkeeping), so calls
+/// dispatch on `&Gate` without a lock — the sequential answer
+/// order the baseline had is the guard's ordering tracker's job,
+/// not a dispatch lock's.
+pub struct PratiqueHandler {
+    gate: Arc<Gate>,
+}
+
+impl PratiqueHandler {
+    /// Wrap a loaded gate for SDK serving.
+    pub fn new(gate: Gate) -> PratiqueHandler {
+        PratiqueHandler {
+            gate: Arc::new(gate),
+        }
+    }
+}
+
+/// The served tool surface as rmcp [`Tool`] values, converted from
+/// the hand-written definitions so the wire payload cannot drift
+/// from [`Gate::tool_definitions`]. Conversion failure is a
+/// build-time class bug (the definitions are compiled in), surfaced
+/// as an internal error, never a silent drop.
+fn rmcp_tools() -> Result<Vec<Tool>, String> {
+    let definitions = Gate::tool_definitions();
+    let mut tools = Vec::new();
+    for def in definitions.as_array().cloned().unwrap_or_default() {
+        let tool: Tool =
+            serde_json::from_value(def).map_err(|e| format!("tool definition: {e}"))?;
+        tools.push(tool);
+    }
+    Ok(tools)
+}
+
+impl ServerHandler for PratiqueHandler {
+    /// Modern era only: `server/discover` advertises exactly this
+    /// one version and the SDK validates every request's `_meta`
+    /// against it.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(&[ProtocolVersion::V_2026_07_28])
+    }
+
+    fn get_info(&self) -> RmcpServerConfig {
+        RmcpServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("pratique", env!("CARGO_PKG_VERSION")))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let tools = rmcp_tools()
+            .map_err(|e| ErrorData::internal_error(format!("internal error: {e}"), None))?;
+        Ok(ListToolsResult {
+            tools,
+            ..Default::default()
+        })
+    }
+
+    /// Tool failures stay MCP `isError` results (never RPC errors),
+    /// with the same payloads the hand-rolled transport produced:
+    /// compact-JSON text + `structuredContent` on success, the
+    /// typed refusal message on failure. The one addition is the
+    /// modern spec's `resultType` discriminator, set by the SDK
+    /// constructors.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let args = request
+            .arguments
+            .map(Value::Object)
+            .unwrap_or_else(|| json!({}));
+        match self.gate.call_tool(&request.name, &args) {
+            Ok(value) => {
+                let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string());
+                let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+                result.structured_content = Some(value);
+                Ok(result.into())
+            }
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into()),
+        }
+    }
+}
+
+/// Duplex buffer between the era guard and the SDK service. The
+/// SDK consumes incrementally, so this only needs to cover
+/// request/response bursts, not whole payloads.
+const DUPLEX_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Serve until stdin EOF: the era guard owns stdio, the SDK
+/// service sits behind an in-process duplex, and a pump copies
+/// its responses back to stdout through the same lock the guard
+/// writes with. The `RunningService` is kept alive on
+/// `waiting()` for the whole session — dropping it would close
+/// the server after the first request.
+async fn serve_modern(handler: PratiqueHandler) -> std::io::Result<()> {
+    let (client_side, server_side) = tokio::io::duplex(DUPLEX_BUFFER_BYTES);
+    let (server_read, server_write) = tokio::io::split(server_side);
+    let (client_read, client_write) = tokio::io::split(client_side);
+    let stdout: crate::guard::SharedStdout = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+
+    let ordering = crate::guard::Ordering::new();
+    let serve = tokio::spawn(async move {
+        let transport = AsyncRwTransport::new_server(server_read, server_write);
+        match handler.serve(transport).await {
+            Ok(running) => running
+                .waiting()
+                .await
+                .map(|_| ())
+                .map_err(|e| std::io::Error::other(e.to_string())),
+            // The client closed the connection before selecting a
+            // lifecycle (a probe, a spawn check, a client that only
+            // ever wanted the refusal): bare EOF is a clean end of
+            // session, as it was when the transport was hand-rolled.
+            Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => Ok(()),
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        }
+    });
+    let mut pump = tokio::spawn(crate::guard::pump(
+        client_read,
+        Arc::clone(&stdout),
+        Arc::clone(&ordering),
+    ));
+
+    // When stdin reaches EOF the guard shuts the duplex write side
+    // down, which ends the SDK service; the pump ends when the
+    // service's transport drops. The pump wait is bounded as a
+    // backstop: a response still in flight when the service ends
+    // gets its chance to drain, but a wedged pump cannot hang exit.
+    let guard_result = crate::guard::run(tokio::io::stdin(), client_write, stdout, ordering).await;
+    let serve_result = match serve.await {
+        Ok(result) => result,
+        Err(e) => Err(std::io::Error::other(e.to_string())),
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut pump)
+        .await
+        .is_err()
+    {
+        pump.abort();
+    }
+    guard_result.and(serve_result)
+}
+
+/// Run the stdio MCP server until EOF on stdin.
+///
+/// stdout is the protocol channel — diagnostics go to stderr only.
+/// Lines over [`FRAME_BYTES_MAX`] are refused by the era guard
+/// with a typed error and the server keeps serving. The gate is
+/// loaded synchronously by the caller; only the framing runs on
+/// the async runtime, so the CLI's synchronous command paths are
+/// untouched.
 ///
 /// # Errors
-/// Returns an I/O error when reading or writing the transport fails.
-pub fn serve<R: BufRead, W: Write>(
-    mut reader: R,
-    mut writer: W,
-    gate: &Gate,
-) -> std::io::Result<()> {
-    loop {
-        let response = match read_frame(&mut reader)? {
-            Frame::Eof => return Ok(()),
-            Frame::TooLarge => Some(rpc_error(Value::Null, -32600, "frame exceeds size bound")),
-            Frame::Line(bytes) => {
-                if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
-                    None
-                } else {
-                    match serde_json::from_slice::<Value>(&bytes) {
-                        Ok(frame) => handle_frame(gate, &frame),
-                        Err(_) => Some(rpc_error(Value::Null, -32700, "parse error")),
-                    }
-                }
-            }
-        };
-        if let Some(response) = response {
-            let text = serde_json::to_string(&response)
-                .unwrap_or_else(|_| "{\"jsonrpc\":\"2.0\",\"id\":null}".to_string());
-            writer.write_all(text.as_bytes())?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
-        }
-    }
+/// Returns an I/O error when the runtime cannot start or the
+/// transport fails unrecoverably.
+pub fn serve_stdio(gate: Gate) -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(serve_modern(PratiqueHandler::new(gate)))
 }

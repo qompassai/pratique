@@ -174,11 +174,19 @@ Config file (JSON, via `--config` or `PRATIQUE_CONFIG`):
 
 ## MCP surface
 
-Newline-delimited JSON-RPC 2.0 over stdio: `initialize`, `ping`,
-`tools/list`, `tools/call`. Malformed frames get JSON-RPC errors and
-the server keeps serving; frames are bounded at 2 MiB and oversize
-frames are consumed in sync and answered with an error. Execution
-failures of well-formed calls return tool results with `isError: true`.
+Modern era only (protocol 2026-07-28), framed by an era guard in
+front of the rmcp SDK: `server/discover`, `tools/list`, `tools/call`
+over newline-delimited stdio. `initialize` is refused with error
+-32022 naming the supported version, whatever version is offered;
+requests without the modern `_meta` are refused; notifications are
+dropped unexecuted (a notification-shaped `tools/call` never runs —
+the pre-0.2 hand-rolled transport executed it and answered with id
+null; retired deliberately at the migration). Malformed frames get
+JSON-RPC errors and the server keeps serving; frames are bounded
+at 2 MiB and oversize frames are consumed in sync and answered with
+an error. Execution failures of well-formed calls return tool
+results with `isError: true`. See COMPLIANCE.md for the conformance
+record.
 
 | tool | annotations | contract |
 |---|---|---|
@@ -196,9 +204,12 @@ asset tool covers both S2 registration and S3 upload purposes.
 Role-shaped grouping (trigger-scoped loading): one group, *gate* —
 all three tools; the surface is the domain.
 
-Release record: client matrix — MCP Inspector **not run**, rose
-**not run**, phlow **not run**; the surface is verified by the crate's
-own protocol tests only. Named here rather than upgraded after the fact.
+Release record: client matrix — MCP Inspector **run** at the 0.2.0
+migration (strict-modern `tools/list` exit 0 with no warnings; the
+listed surface is byte-identical to the pre-migration surface),
+rose **not run**, phlow **not run**; the wire contract is verified
+by the crate's own era battery (tests/era.rs) against the real
+binary. Named here rather than upgraded after the fact.
 
 ## Stage boundary
 

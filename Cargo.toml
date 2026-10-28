@@ -1,12 +1,19 @@
 [package]
 name = "pratique"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Enforcement-gate MCP: a pure decide() core over lane-separated rule packs."
 license = "Apache-2.0"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+# rmcp is pinned to the fleet version (D-113 standardization): one
+# SDK version across every estate server; bumps are single fleet
+# events. As of 0.2.0 the server speaks the modern protocol era
+# only (2026-07-28), framed by src/guard.rs; the CLI's synchronous
+# command paths gain no async dependency surface.
+rmcp = { version = "=3.8.0", features = ["server", "transport-io"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time"] }
 serde_json = "1"
 sha2 = "0.10"
 unicode-normalization = "0.1"

@@ -4,24 +4,20 @@
 #[allow(dead_code)]
 mod common;
 
-use std::io::Cursor;
-
 use pratique::core::{AssetSubject, Subject, Verdict, decide, decide_asset, decide_upload};
-use pratique::mcp::{Gate, serve};
+use pratique::mcp::Gate;
 use pratique::rules::{Mode, load_pack, sha256_hex};
 use serde_json::{Value, json};
 
 use common::{asset, check, load, subject, temp_dir};
 
-fn run_mcp(gate: &Gate, input: &str) -> Vec<Value> {
-    let mut out: Vec<u8> = Vec::new();
-    serve(Cursor::new(input.as_bytes().to_vec()), &mut out, gate)
-        .unwrap_or_else(|err| panic!("serve must not fail: {err}"));
-    String::from_utf8(out)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+/// Domain-level tool dispatch: the framing half of the old wire
+/// harness (era admission, JSON-RPC envelopes) is covered by the
+/// binary-level battery in tests/era.rs since the rmcp migration;
+/// these tests assert the payloads and typed errors the framing
+/// carries.
+fn call_tool(gate: &Gate, name: &str, arguments: Value) -> Result<Value, String> {
+    gate.call_tool(name, &arguments)
 }
 
 #[test]
@@ -170,43 +166,26 @@ fn adversarial_empty_subject_documented_allow() {
 }
 
 #[test]
-fn adversarial_malformed_jsonrpc_frame_errors_and_server_survives() {
-    let gate = Gate::new(
-        load("ntranch", &[]),
-        temp_dir("badframe").join("audit.jsonl"),
-    );
-    let responses = run_mcp(
-        &gate,
-        "this is not json\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n",
-    );
-    assert_eq!(responses.len(), 2);
-    assert_eq!(responses[0]["error"]["code"], -32700);
-    assert_eq!(responses[1]["id"], 7);
-    assert_eq!(responses[1]["result"], json!({}));
-}
-
-#[test]
 fn adversarial_unknown_tool_and_unknown_lane_are_errors_not_panics() {
     let gate = Gate::new(
         load("ntranch", &[]),
         temp_dir("unknown").join("audit.jsonl"),
     );
-    let unknown_tool = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": "pratique_nope", "arguments": {} }
-    });
-    let responses = run_mcp(&gate, &format!("{unknown_tool}\n"));
-    assert_eq!(responses[0]["error"]["code"], -32602);
+    // Baseline framing turned this into a -32602 RPC error; the
+    // domain error string is the same typed refusal, now carried
+    // by an isError tool result (the fleet's post-migration shape,
+    // proven at the wire in tests/era.rs).
+    let unknown =
+        call_tool(&gate, "pratique_nope", json!({})).expect_err("unknown tool must be an error");
+    assert_eq!(unknown, "unknown tool: pratique_nope");
 
-    let bad_lane = json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {
-            "name": "pratique_check_text",
-            "arguments": { "text": "hello", "lane": "mars", "kind": "generic" }
-        }
-    });
-    let responses = run_mcp(&gate, &format!("{bad_lane}\n"));
-    assert_eq!(responses[0]["result"]["isError"], true);
+    let bad_lane = call_tool(
+        &gate,
+        "pratique_check_text",
+        json!({ "text": "hello", "lane": "mars", "kind": "generic" }),
+    )
+    .expect_err("unknown lane must be an error");
+    assert_eq!(bad_lane, "unknown lane: mars");
 }
 
 #[test]
@@ -215,15 +194,13 @@ fn adversarial_audit_log_contains_hash_never_raw_text() {
     let gate = Gate::new(load("ntranch", &[]), log.clone());
     let secret = "ZXQW-secret-marker-9182";
     let text = format!("Ondine {secret} walks in.");
-    let frame = json!({
-        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-        "params": {
-            "name": "pratique_check_text",
-            "arguments": { "text": text, "lane": "ntranch", "kind": "strobe" }
-        }
-    });
-    let responses = run_mcp(&gate, &format!("{frame}\n"));
-    assert_eq!(responses[0]["result"]["isError"], false);
+    let payload = call_tool(
+        &gate,
+        "pratique_check_text",
+        json!({ "text": text, "lane": "ntranch", "kind": "strobe" }),
+    )
+    .expect("the call itself must succeed");
+    assert_eq!(payload["overall"], "deny");
     let log_text = std::fs::read_to_string(&log).unwrap();
     assert!(log_text.contains(&sha256_hex(text.as_bytes())));
     assert!(log_text.contains("\"pack_id\":\"ntranch\""));
@@ -656,20 +633,17 @@ fn adversarial_asset_audit_log_contains_hash_never_raw_metadata() {
     let log = temp_dir("asset-audit").join("audit.jsonl");
     let gate = Gate::new(load("ntranch", &[]), log.clone());
     let secret = "ZXQW-secret-model-9182";
-    let frame = json!({
-        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
-        "params": {
-            "name": "pratique_check_asset",
-            "arguments": {
-                "lane": "ntranch",
-                "stamp": "ntranch/atelier",
-                "character": "Vivienne",
-                "models": ["vivienne-chibi", "vivienne-mature", secret]
-            }
-        }
-    });
-    let responses = run_mcp(&gate, &format!("{frame}\n"));
-    assert_eq!(responses[0]["result"]["isError"], false);
+    call_tool(
+        &gate,
+        "pratique_check_asset",
+        json!({
+            "lane": "ntranch",
+            "stamp": "ntranch/atelier",
+            "character": "Vivienne",
+            "models": ["vivienne-chibi", "vivienne-mature", secret]
+        }),
+    )
+    .expect("the call itself must succeed");
     let subject = asset(
         "ntranch",
         Some("ntranch/atelier"),
@@ -781,26 +755,25 @@ fn adversarial_mcp_check_asset_bad_arguments_error_and_server_survives() {
         load("ntranch", &[]),
         temp_dir("badasset").join("audit.jsonl"),
     );
-    let bad_purpose = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {
-            "name": "pratique_check_asset",
-            "arguments": { "lane": "ntranch", "purpose": "sideways" }
-        }
-    });
-    let bad_models = json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {
-            "name": "pratique_check_asset",
-            "arguments": { "lane": "ntranch", "models": "not-an-array" }
-        }
-    });
-    let ping = json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" });
-    let responses = run_mcp(&gate, &format!("{bad_purpose}\n{bad_models}\n{ping}\n"));
-    assert_eq!(responses.len(), 3);
-    assert_eq!(responses[0]["result"]["isError"], true);
-    assert_eq!(responses[1]["result"]["isError"], true);
-    assert_eq!(responses[2]["result"], json!({}));
+    let bad_purpose = call_tool(
+        &gate,
+        "pratique_check_asset",
+        json!({ "lane": "ntranch", "purpose": "sideways" }),
+    )
+    .expect_err("bad purpose must be an error");
+    assert_eq!(bad_purpose, "unknown purpose: sideways");
+    let bad_models = call_tool(
+        &gate,
+        "pratique_check_asset",
+        json!({ "lane": "ntranch", "models": "not-an-array" }),
+    )
+    .expect_err("non-array models must be an error");
+    assert_eq!(bad_models, "non-array argument: models");
+    // The gate keeps deciding after both failures (wire-level
+    // survival, including framing faults, is tests/era.rs).
+    let status = call_tool(&gate, "pratique_gate_status", json!({}))
+        .expect("gate must keep serving after bad calls");
+    assert_eq!(status["pack_id"], "ntranch");
 }
 
 #[test]
