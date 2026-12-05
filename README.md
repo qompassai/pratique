@@ -221,3 +221,7 @@ In (S3): the `license_record` check kind, the upload gate
 `purpose: upload`). Out (later stages): commit-message subjects, any
 network transport, any consumer-side wiring (atelier / corpus factory
 / HF upload path call the gate; the gate does not call them).
+
+## License
+
+This repository is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full text. Vendored third-party components in this repository remain under their own licences, as noted in their respective directories.
