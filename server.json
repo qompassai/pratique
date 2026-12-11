@@ -1,0 +1,44 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "io.github.qompassai/identity": {
+        "cratesIo": "https://crates.io/users/qompassai",
+        "github": "https://github.com/qompassai",
+        "publisher": "Qompass AI"
+      },
+      "io.github.qompassai/pratique": {
+        "generatedFrom": {
+          "date": "2026-12-09",
+          "generator": "pratique apps lane regen_cards.py (2026-12-09), shape of the 2026-12-08 install lane's generate_pratique.py",
+          "sourceCommit": "3780c331389a6504603d88af2f549ee2d9d694d7"
+        },
+        "versionNote": "Development register 0.3.0 (two-register versioning: no 1.0 claim). Derived at /opt install time from the installed binary's live tools/list per the repo standard derivation clause; the pratique tree carries no server.json of its own. 0.3.0 adds the MCP Apps gate-status surface (ui://pratique/gate-status, SEP-1865), additive only: tool text results are byte-identical with/without the extension. Prepared for registry publication; publication itself is Owner-gated and has NOT happened."
+      },
+      "io.github.qompassai/pratique/generated-from": {
+        "date": "2026-12-11",
+        "generator": "gunsmith 0.6.0",
+        "sourceCommit": "3780c33"
+      }
+    }
+  },
+  "description": "Pratique: an enforcement gate for rule packs. One process loads exactly one rule pack; a pure decide() core evaluates text and asset subjects against the pack's checks; every decision is written to the pack's own append-only audit log.",
+  "name": "io.github.qompassai/pratique",
+  "packages": [
+    {
+      "identifier": "pratique",
+      "registryType": "cargo",
+      "transport": {
+        "type": "stdio"
+      },
+      "version": "0.3.0"
+    }
+  ],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/qompassai/pratique"
+  },
+  "title": "Pratique",
+  "version": "0.3.0",
+  "websiteUrl": "https://github.com/qompassai/pratique"
+}

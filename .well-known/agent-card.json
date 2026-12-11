@@ -1,0 +1,69 @@
+{
+  "capabilities": {
+    "extensions": [
+      {
+        "description": "This agent's interface is MCP over stdio, not A2A. The card is a capability manifest and discovery record, not an A2A endpoint declaration; no A2A endpoint exists for this agent. The params carry the invocation facts a client config generator needs to wire this server from the card alone.",
+        "params": {
+          "generatedFrom": {
+            "date": "2026-12-11",
+            "generator": "gunsmith 0.6.0",
+            "sourceCommit": "3780c33"
+          },
+          "implementation": "rmcp",
+          "interface": "mcp",
+          "invocation": {
+            "args": [
+              "--pack",
+              "/opt/pratique/specs/packs/qompass",
+              "serve"
+            ],
+            "command": "/opt/pratique/bin/pratique",
+            "protocolEra": "2026-07-28",
+            "transport": "stdio"
+          },
+          "registryName": "io.github.qompassai/pratique",
+          "tools": [
+            "pratique_check_asset",
+            "pratique_check_text",
+            "pratique_gate_status"
+          ]
+        },
+        "required": false,
+        "uri": "https://qompass.ai/extensions/mcp-interface/v1"
+      }
+    ],
+    "pushNotifications": false,
+    "streaming": false
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "description": "Pratique: an enforcement gate for rule packs. One process loads exactly one rule pack; a pure decide() core evaluates text and asset subjects against the pack's checks; every decision is written to the pack's own append-only audit log.",
+  "documentationUrl": "https://github.com/qompassai/pratique",
+  "name": "Pratique",
+  "provider": {
+    "organization": "Qompass AI",
+    "url": "https://qompass.ai"
+  },
+  "skills": [
+    {
+      "description": "pratique_check_asset: Run the loaded rule pack's asset checks over one asset's structured metadata and return per-check verdicts; pratique_check_text: Run the loaded rule pack's text checks over one subject and return per-check verdicts; pratique_gate_status: Report the loaded pack: identity, lane, check wiring and modes, and rule provenance with per-file SHA-256 hashes (pratique_check_asset, pratique_check_text, pratique_gate_status).",
+      "id": "pratique-surface",
+      "name": "pratique surface",
+      "tags": [
+        "mcp"
+      ]
+    }
+  ],
+  "supportedInterfaces": [
+    {
+      "protocolBinding": "https://qompass.ai/extensions/mcp-interface/v1",
+      "protocolVersion": "1.0",
+      "url": "/opt/pratique/bin/pratique"
+    }
+  ],
+  "version": "0.3.0"
+}
