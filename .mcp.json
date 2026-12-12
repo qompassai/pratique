@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "pratique": {
+      "command": "/opt/pratique/bin/pratique",
+      "args": [
+        "--pack",
+        "/opt/pratique/specs/packs/qompass",
+        "serve"
+      ]
+    }
+  }
+}
