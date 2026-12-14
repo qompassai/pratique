@@ -1,6 +1,6 @@
 # Capability doc — pratique
 
-- **Server:** pratique 0.3.0 (`io.github.qompassai/pratique`)
+- **Server:** pratique 0.3.0 (`ai.qompass/pratique`)
 - **Implementation:** rmcp
 - **Protocol era:** 2026-07-28
 - **Transport:** stdio
@@ -25,7 +25,7 @@
     ```markdown
     # Capability doc — pratique
 
-    - **Server:** pratique 0.3.0 (`io.github.qompassai/pratique`)
+    - **Server:** pratique 0.3.0 (`ai.qompass/pratique`)
     - **Implementation:** rmcp
     - **Protocol era:** 2026-07-28
     - **Transport:** stdio
