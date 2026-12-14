@@ -21,7 +21,7 @@
             "protocolEra": "2026-07-28",
             "transport": "stdio"
           },
-          "registryName": "io.github.qompassai/pratique",
+          "registryName": "ai.qompass/pratique",
           "tools": [
             "pratique_check_asset",
             "pratique_check_text",
