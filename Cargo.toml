@@ -15,5 +15,6 @@ serde = { version = "1", features = ["derive"] }
 rmcp = { version = "=3.8.0", features = ["server", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time"] }
 serde_json = "1"
+toml = "0.9"
 sha2 = "0.10"
 unicode-normalization = "0.1"

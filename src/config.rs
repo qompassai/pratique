@@ -7,6 +7,14 @@
 //! `PRATIQUE_AUDIT_LOG` env > the pack's own `audit_log` name (resolved
 //! inside the pack directory, so different packs never share a log file) >
 //! `~/.local/share/pratique/<pack_id>.jsonl`.
+//!
+//! The config file itself resolves as: `--config` flag >
+//! `PRATIQUE_CONFIG` env > `$XDG_CONFIG_HOME/pratique/pratique.toml`
+//! (env-first; fallback `~/.config/pratique/pratique.toml`) when that
+//! file exists. A missing XDG file is not an error — the defaults
+//! above apply. Files named by flag/env keep the historical JSON
+//! shape; the XDG default file is TOML (chosen by the `.toml`
+//! extension).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -77,18 +85,33 @@ impl Config {
     /// Returns [`ConfigError`] for unreadable/malformed files and bad
     /// mode spellings.
     pub fn load(explicit_path: Option<PathBuf>) -> Result<Self, ConfigError> {
-        let path = explicit_path.or_else(|| std::env::var_os(ENV_CONFIG).map(PathBuf::from));
+        let path = explicit_path
+            .or_else(|| std::env::var_os(ENV_CONFIG).map(PathBuf::from))
+            .or_else(|| {
+                let candidate = xdg_config_path()?;
+                candidate.exists().then_some(candidate)
+            });
         let mut config = Config::default();
         if let Some(path) = path {
             let bytes = std::fs::read(&path).map_err(|err| ConfigError::File {
                 path: path.clone(),
                 message: err.to_string(),
             })?;
-            let file: ConfigFile =
-                serde_json::from_slice(&bytes).map_err(|err| ConfigError::File {
+            let file: ConfigFile = if path.extension().is_some_and(|ext| ext == "toml") {
+                let text = String::from_utf8(bytes).map_err(|err| ConfigError::File {
                     path: path.clone(),
                     message: err.to_string(),
                 })?;
+                toml::from_str(&text).map_err(|err| ConfigError::File {
+                    path: path.clone(),
+                    message: err.to_string(),
+                })?
+            } else {
+                serde_json::from_slice(&bytes).map_err(|err| ConfigError::File {
+                    path: path.clone(),
+                    message: err.to_string(),
+                })?
+            };
             config.pack_dir = file.pack_dir.map(PathBuf::from);
             config.audit_log = file.audit_log.map(PathBuf::from);
             for (check_id, value) in file.modes {
@@ -130,5 +153,81 @@ impl Config {
             .join("share")
             .join("pratique")
             .join(format!("{}.jsonl", pack.pack_id))
+    }
+}
+
+/// The config home: `$XDG_CONFIG_HOME` when set non-empty, else
+/// `$HOME/.config`. Pure for testability.
+fn config_home(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg));
+        }
+    }
+    home.map(|h| PathBuf::from(h).join(".config"))
+}
+
+/// The default config file: `<config home>/pratique/pratique.toml`.
+fn xdg_config_path() -> Option<PathBuf> {
+    config_home(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .map(|home| home.join("pratique").join("pratique.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn config_home_prefers_xdg() {
+        let got = config_home(
+            Some(OsString::from("/cfg")),
+            Some(OsString::from("/home/u")),
+        );
+        assert_eq!(got, Some(PathBuf::from("/cfg")));
+    }
+
+    #[test]
+    fn config_home_falls_back_to_dot_config() {
+        let got = config_home(None, Some(OsString::from("/home/u")));
+        assert_eq!(got, Some(PathBuf::from("/home/u/.config")));
+        let got = config_home(Some(OsString::new()), Some(OsString::from("/home/u")));
+        assert_eq!(got, Some(PathBuf::from("/home/u/.config")));
+    }
+
+    #[test]
+    fn toml_config_file_parses() {
+        let dir = std::env::temp_dir().join(format!("pratique-cfg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pratique.toml");
+        std::fs::write(
+            &path,
+            "pack_dir = \"/packs/q\"
+[modes]
+name_rule = \"enforce\"
+",
+        )
+        .unwrap();
+        let config = Config::load(Some(path)).unwrap();
+        assert_eq!(config.pack_dir, Some(PathBuf::from("/packs/q")));
+        assert_eq!(config.modes.get("name_rule"), Some(&Mode::Enforce));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn json_config_file_still_parses() {
+        let dir = std::env::temp_dir().join(format!("pratique-cfg-json-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{\"pack_dir\": \"/packs/j\"}").unwrap();
+        let config = Config::load(Some(path)).unwrap();
+        assert_eq!(config.pack_dir, Some(PathBuf::from("/packs/j")));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
